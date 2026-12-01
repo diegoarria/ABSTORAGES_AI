@@ -59,7 +59,14 @@ function fechaLibreADate(txt) {
 // se puede interpretar nada, se usa un bucket FIJO (no depende de cuándo se
 // llama) — más conservador: prefiere hacer competir capacidad que no
 // debería, antes que dejar pasar una colisión real.
-const SEMANA_SIN_FECHA = 'sin-fecha-confirmada';
+// CORRECCIÓN (01-dic-2026, auditoría final de seguridad operativa): la
+// columna `semana` en Postgres es VARCHAR(10) — el sentinela anterior
+// ('sin-fecha-confirmada', 21 caracteres) truena con un error real de
+// Postgres ("value too long") en cuanto se llama reservarCapacidad() sin
+// fecha, que es justo lo que hacía el endpoint de confirmación admin antes
+// de la corrección de abajo (confirmarPropuestaGuardada sin opts). Debe
+// caber en 10 caracteres.
+const SEMANA_SIN_FECHA = 'sin-fecha'; // 9 caracteres
 function semanaISO(fechaStr) {
   let base;
   if (/^\d{4}-\d{2}-\d{2}$/.test(fechaStr || '')) base = new Date(fechaStr + 'T12:00:00Z');

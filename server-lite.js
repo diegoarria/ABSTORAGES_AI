@@ -109,6 +109,7 @@ const difusionFinDeSemana = require('./backend/services/difusionFinDeSemana');
 const recordatorioFlotaNegociada = require('./backend/services/recordatorioFlotaNegociada');
 const capacityCommitmentManager = require('./backend/services/capacityCommitmentManager'); // FASE 3
 const supplierFollowUp = require('./backend/services/supplierFollowUp'); // FASE 3
+const exceptionManagement = require('./backend/services/exceptionManagement'); // FASE 4
 const cadenciaSeguimiento = require('./backend/services/cadenciaSeguimiento');
 const db          = require('./backend/db/db');
 const tms         = require('./backend/services/tms');
@@ -117,6 +118,8 @@ const gpsProviders = require('./backend/services/gpsProviders');
 const ordersStore = require('./backend/services/ordersStore');
 const contactos   = require('./backend/services/contactos');
 const rutasProveedor = require('./backend/services/rutasProveedor');
+const routeCoverage = require('./backend/services/routeCoverage'); // FASE 4.5
+const capacityAllocation = require('./backend/services/capacityAllocation'); // FASE 4.5
 const sofiaOperacion = require('./backend/services/sofiaOperacion');
 const colocaciones = require('./backend/services/colocaciones');
 const kpisSofia = require('./backend/services/kpisSofia');
@@ -300,6 +303,7 @@ async function prepararTextoWA(text, to) {
     .replace(/TARIFA_MENCIONADA\s*:[\s\S]*$/gi, '')
     .replace(/SUGERENCIA_PROVEEDOR\s*:[\s\S]*$/gi, '')
     .replace(/CONFIRMAR_UNIDAD_URGENTE\s*:[\s\S]*$/gi, '')
+    .replace(/CONSULTA_COBERTURA\s*:[\s\S]*$/gi, '')
     .replace(/CERRAR_CHAT/gi, '')
     .replace(/ESCALAR_HUMANO/gi, '')
     .trim();
@@ -415,6 +419,20 @@ async function buscarUnidadParaOrden(lead) {
       pushActividad({ agente: 'SOFIA', tipo: 'SIN_UNIDAD', mensaje: `Folio ${lead.folio || ''}: SOFIA está pausada — nadie fue contactado`, metadata: { folio: lead.folio } });
       return { estado: 'pausada' };
     }
+    // FASE 4.5 (01-dic-2026) — solicitud de VARIAS unidades: en vez de la
+    // escalera de un solo ganador (sofiaOperacion.iniciarBusqueda), se
+    // genera una PROPUESTA de distribución entre proveedores
+    // (capacityAllocation.js, Fase 4) — nunca reserva ni contacta a nadie
+    // por su cuenta. Queda guardada por folio para que el equipo la
+    // confirme desde el flujo de aprobación existente
+    // (POST /api/colocaciones/:folio/confirmar-distribucion).
+    if (Number(lead.unidadesSolicitadas) > 1) {
+      const propuesta = await capacityAllocation.proponerDistribucion({
+        origen: lead.origen, destino: lead.destino, tipoUnidad: lead.tipo_unidad, fecha: lead.fecha_carga,
+        folio: lead.folio, unidadesSolicitadas: Number(lead.unidadesSolicitadas), candidatos: elegidos,
+      });
+      return { estado: 'propuesta_generada', propuesta, elegidos: elegidos.length, candidatos: candidatos.length };
+    }
     // Ranking + escalera por olas + horario + seguimiento: ver sofiaOperacion.js
     sofiaOperacion.iniciarBusqueda(lead, elegidos).catch(e => console.error('[SOFIA] Error iniciando búsqueda (folio ' + lead.folio + '):', e.message));
     return { estado: 'iniciada', elegidos: elegidos.length, omitidos: omitidos.length, candidatos: candidatos.length };
@@ -443,6 +461,7 @@ async function procesarRequerimiento(rq, persona) {
     folio: rq.folio, empresa: rq.cliente, nombre: rq.cliente, origen: rq.origen, destino: rq.destino, tipo_unidad: rq.tipo_unidad,
     fecha_carga: cargaTxt, fecha_descarga: descargaTxt, sara_nota: 'requerimiento_whatsapp', sessionId: `req_${rq.folio}`,
     urgente: esTop5, exigencia_calidad: perfilCliente?.exigencia_calidad || null,
+    unidadesSolicitadas: rq.unidadesSolicitadas || 1, // FASE 4.5 — ver requerimiento.js
   };
   await ordersStore.guardarOrden(lead).catch(e => console.error('[ordersStore]', e.message));
   folioContexto.registrar(rq.folio, {
@@ -458,6 +477,15 @@ async function procesarRequerimiento(rq, persona) {
   if (!r || r.estado === 'error') return `Recibí el requerimiento del ${resumen} Pero tuve un problema al buscar proveedores y no contacté a nadie. Revísalo en el portal.`;
   if (r.estado === 'pausada') return `Recibí el requerimiento del ${resumen} Estoy pausada, así que no contacté a ningún proveedor.`;
   if (r.estado === 'sin_ruta') return `Recibí el requerimiento del ${resumen} No tengo ningún proveedor activo que cubra esa ruta en mi Base de Datos (${r.candidatos} proveedores revisados), así que no contacté a nadie. Puedes agregarles esa ruta desde la Base de Datos.`;
+  // FASE 4.5 — solicitud de varias unidades: se presenta la PROPUESTA de
+  // distribución, nunca se confirma ni se reserva sola. El equipo la
+  // aprueba desde el portal (POST /api/colocaciones/:folio/confirmar-distribucion).
+  if (r.estado === 'propuesta_generada') {
+    const p = r.propuesta;
+    const filas = p.distribucion.map(f => `- ${f.nombre}: ${f.unidadesPropuestas} unidad(es)${f.sinTechoDeclarado ? ' (sin capacidad declarada, se le pediría con cautela)' : ` (de ${f.unidadesDisponiblesDeclaradas} que tiene disponibles)`}`).join('\n');
+    const faltante = p.unidadesFaltantes > 0 ? `\n\n⚠️ Quedan ${p.unidadesFaltantes} unidad(es) sin cubrir con la capacidad real conocida hoy.` : '';
+    return `Recibí el requerimiento del ${resumen}\n\nPropuesta de distribución para ${rq.unidadesSolicitadas} unidades (NO reservé nada todavía, falta tu aprobación):\n${filas || '(ningún proveedor viable encontrado)'}${faltante}\n\nConfírmalo desde el portal cuando lo revises.`;
+  }
   const c = colocaciones.obtener(rq.folio);
   const contactados = Object.values(c?.proveedores || {}).map(p => p.nombre);
   if (!contactados.length) return `Recibí el requerimiento del ${resumen} Encontré ${r.elegidos} proveedores que cubren la ruta. Ahorita estamos fuera de horario de contacto, así que empiezo a escribirles cuando abra el horario.`;
@@ -850,6 +878,19 @@ app.post('/webhook/whatsapp', express.urlencoded({ extended: false }), async (re
       }
     }
 
+    // FASE 4.5 — alguien del equipo pregunta por la cobertura de una ruta (o
+    // qué rutas necesitan desarrollo). Ver sofia-prompt.js, routeCoverage.js.
+    if (agente === 'sofia' && personaEquipo) {
+      const ccm = respuesta.match(/CONSULTA_COBERTURA\s*:\s*(\{[^\n]*\})/i);
+      if (ccm) {
+        let d = {}; try { d = JSON.parse(ccm[1]); } catch {}
+        manejarConsultaCobertura(d).then(msg => {
+          sendWhatsApp(phone, msg, agente).catch(() => {});
+          pushActividad({ agente: 'SOFIA', tipo: 'CONSULTA_COBERTURA', mensaje: `${personaEquipo.nombre} consultó cobertura${d.origen ? ` de ${d.origen} → ${d.destino}` : ' general (rutas débiles)'}`, metadata: d });
+        }).catch(e => console.error('[CONSULTA_COBERTURA]', e.message));
+      }
+    }
+
     // El cliente le confirmó a SARA que sigue necesitando la unidad con
     // urgencia (tras el aviso de "ya tenemos unidad confirmada, ¿la sigues
     // necesitando?") — se cierra automático con el proveedor recomendado.
@@ -1071,6 +1112,25 @@ const CONFIRMA_DIFUSION = /^\s*(s[ií]|sip|simon|sim[oó]n|confirmo|confirmado|d
 const CANCELA_DIFUSION  = /^\s*(no|cancela(r)?|mejor no|det[eé]n(te)?|para(le)?|olv[ií]dalo)(?=[\s,.!?]|$)/i;
 const VENTANA_CONFIRMACION_DIFUSION_MS = 10 * 60 * 1000; // 10 min — después expira sola
 
+// FASE 4.5 (01-dic-2026) — formatea el resultado de routeCoverage.js para
+// que el equipo lo lea en WhatsApp, en texto natural con los números reales
+// (nunca los inventa el modelo — se calculan aquí con datos reales y se le
+// mandan ya armados).
+function formatearCobertura(c) {
+  return `📊 Cobertura ${c.origen} → ${c.destino}: *${c.categoria}* (por proveedores: ${c.categoriaPorProveedores}, por capacidad: ${c.categoriaPorCapacidad}).\n` +
+    `${c.proveedoresRegistrados} proveedor(es) registrados, ${c.proveedoresActivosRecientemente} activos en los últimos 30 días, ${c.proveedoresConCapacidadPotencial} con capacidad declarada (${c.capacidadRestanteTotal} unidad(es) restantes esta semana).` +
+    (c.recomendacion ? `\n\n💡 ${c.recomendacion}` : '');
+}
+async function manejarConsultaCobertura(d) {
+  if (d.origen && d.destino) {
+    const c = await routeCoverage.analizarCobertura(d.origen, d.destino);
+    return formatearCobertura(c);
+  }
+  const debiles = await routeCoverage.rutasQueNecesitanDesarrollo();
+  if (!debiles.length) return '📊 Revisé las rutas prioritarias y las demás con historial — ninguna está en categoría "limitada" o "crítica" ahorita.';
+  return `📊 Rutas que necesitan desarrollo (de peor a mejor):\n` + debiles.map(c => `- ${c.origen} → ${c.destino}: ${c.categoria}${c.esRutaPrioritaria ? ' (prioritaria)' : ''}`).join('\n');
+}
+
 async function manejarComandoDifusion(agente, texto) {
   const mod = agente === 'sofia' ? difusionGeneral : difusionClientes;
   const pendiente = confirmacionDifusionPendiente.get(agente);
@@ -1254,6 +1314,17 @@ async function manejarMensajeKapso(phone, texto) {
           sendWhatsAppKapso(phone, msg).catch(() => {});
         }).catch(e => console.error('[DIFUSION_RUTA]', e.message));
       }
+    }
+
+    // FASE 4.5 — alguien del equipo pregunta por la cobertura de una ruta (o
+    // qué rutas necesitan desarrollo). Ver sofia-prompt.js, routeCoverage.js.
+    const ccm = respuesta.match(/CONSULTA_COBERTURA\s*:\s*(\{[^\n]*\})/i);
+    if (ccm) {
+      let d = {}; try { d = JSON.parse(ccm[1]); } catch {}
+      manejarConsultaCobertura(d).then(msg => {
+        sendWhatsAppKapso(phone, msg).catch(() => {});
+        pushActividad({ agente: 'SOFIA', tipo: 'CONSULTA_COBERTURA', mensaje: `${personaEquipo.nombre} consultó cobertura${d.origen ? ` de ${d.origen} → ${d.destino}` : ' general (rutas débiles)'}`, metadata: d });
+      }).catch(e => console.error('[CONSULTA_COBERTURA]', e.message));
     }
   }
 
@@ -3153,6 +3224,26 @@ app.post('/api/colocaciones/:folio/aprobar', soloAdmin, async (req, res) => {
     res.json(r);
   } catch (e) { res.status(400).json({ error: e.message }); }
 });
+// FASE 4.5 — ver la propuesta de distribución generada para un folio
+// multi-unidad (capacityAllocation.js, Fase 4). Solo lectura.
+app.get('/api/colocaciones/:folio/propuesta-distribucion', adminUOps, (req, res) => {
+  const p = capacityAllocation.obtenerPropuesta(req.params.folio.toUpperCase());
+  if (!p) return res.status(404).json({ error: 'No hay ninguna propuesta de distribución guardada para este folio' });
+  res.json(p);
+});
+// Confirma la propuesta YA generada — una reserva real por proveedor, vía
+// capacityCommitmentManager.js (lock transaccional, Fase 3). Nunca se
+// confirma automáticamente: este botón es el único camino, igual que
+// /aprobar para el caso de un solo proveedor.
+app.post('/api/colocaciones/:folio/confirmar-distribucion', soloAdmin, async (req, res) => {
+  try {
+    const folio = req.params.folio.toUpperCase();
+    const r = await capacityAllocation.confirmarPropuestaGuardada(folio);
+    if (r.motivo === 'propuesta_no_encontrada') return res.status(404).json({ error: 'No hay ninguna propuesta de distribución guardada para este folio' });
+    if (r.motivo === 'ya_confirmada') return res.status(400).json({ error: 'Esta propuesta ya se había confirmado antes' });
+    res.json(r);
+  } catch (e) { res.status(400).json({ error: e.message }); }
+});
 // Detener por completo la difusión de un folio — no se le vuelve a mandar
 // nada a ningún proveedor más (mismo mecanismo que DETENER_BUSQUEDA cuando
 // alguien del equipo se lo avisa a SOFIA por WhatsApp, aquí es un botón).
@@ -4844,7 +4935,7 @@ app.get('/api/gps/stream', (req, res) => {
 // ── Filtro de tokens de control (LEAD_DATA/NUEVA_ORDEN/CERRAR_CHAT/ESCALAR_HUMANO) ─
 // Estos tokens son solo para que el backend los parsee — JAMÁS deben llegar al
 // cliente final, ni en WhatsApp ni en el chat del portal/widget.
-const CONTROL_MARKERS = ['LEAD_DATA:', 'NUEVA_ORDEN:', 'CERRAR_CHAT', 'ESCALAR_HUMANO', 'UPSERT_CONTACTO:', 'ALERTA_CRITICA:', 'ESTATUS_SEGUIMIENTO:', 'RESULTADO_CONTACTO:', 'OFERTA_PROVEEDOR:', 'ESTATUS_UNIDAD:', 'OPERADOR_UNIDAD:', 'RECLAMO_PAGO:', 'DISPONIBILIDAD_FUTURA:', 'DISPONIBILIDAD_RUTA:', 'DIFUSION_RUTA:', 'PROVEEDOR_NUEVO:', 'CHECKLIST_CARGA:', 'REVISION_PENDIENTE:', 'DETENER_BUSQUEDA:', 'TARIFA_MENCIONADA:', 'SUGERENCIA_PROVEEDOR:', 'CONFIRMAR_UNIDAD_URGENTE:', 'FLOTA_PROVEEDOR:', 'LIBERACION_UNIDADES:', 'PERFIL_PROVEEDOR_ACTUALIZADO:'];
+const CONTROL_MARKERS = ['LEAD_DATA:', 'NUEVA_ORDEN:', 'CERRAR_CHAT', 'ESCALAR_HUMANO', 'UPSERT_CONTACTO:', 'ALERTA_CRITICA:', 'ESTATUS_SEGUIMIENTO:', 'RESULTADO_CONTACTO:', 'OFERTA_PROVEEDOR:', 'ESTATUS_UNIDAD:', 'OPERADOR_UNIDAD:', 'RECLAMO_PAGO:', 'DISPONIBILIDAD_FUTURA:', 'DISPONIBILIDAD_RUTA:', 'DIFUSION_RUTA:', 'PROVEEDOR_NUEVO:', 'CHECKLIST_CARGA:', 'REVISION_PENDIENTE:', 'DETENER_BUSQUEDA:', 'TARIFA_MENCIONADA:', 'SUGERENCIA_PROVEEDOR:', 'CONFIRMAR_UNIDAD_URGENTE:', 'FLOTA_PROVEEDOR:', 'LIBERACION_UNIDADES:', 'PERFIL_PROVEEDOR_ACTUALIZADO:', 'CONSULTA_COBERTURA:'];
 const CONTROL_MARKER_MAXLEN = Math.max(...CONTROL_MARKERS.map(m => m.length));
 
 // Negociación proactiva de flota con un proveedor (ver sofia-prompt.js,
@@ -4881,6 +4972,7 @@ function limpiarControlParaCliente(texto) {
     .replace(/TARIFA_MENCIONADA:\s*\{[\s\S]*?\}/gi, '')
     .replace(/SUGERENCIA_PROVEEDOR:\s*\{[\s\S]*?\}/gi, '')
     .replace(/CONFIRMAR_UNIDAD_URGENTE:\s*\{[\s\S]*?\}/gi, '')
+    .replace(/CONSULTA_COBERTURA:\s*\{[\s\S]*?\}/gi, '')
     .replace(/FLOTA_PROVEEDOR:\s*\{[\s\S]*?\}/gi, '')
     .replace(/LIBERACION_UNIDADES:\s*\{[\s\S]*?\}/gi, '')
     // Greedy y sin cruzar línea (a diferencia de las demás señales, esta SÍ
@@ -5031,6 +5123,7 @@ app.listen(PORT, async () => {
   recordatorioFlotaNegociada.iniciar();
   capacityCommitmentManager.iniciar();
   supplierFollowUp.iniciar();
+  exceptionManagement.iniciar();
   difusionClientes.iniciar();
   sofiaOperacion.iniciar({ sendPush });
   kpisSofia.iniciar();

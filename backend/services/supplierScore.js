@@ -69,7 +69,11 @@ async function evaluarDisponibilidad(telefono) {
     // de usarla como señal de disponibilidad, para no ofrecer dos veces la
     // misma unidad.
     let restante = capacidad.valor;
-    try { const r = await capacityCommitmentManager.capacidadRestante(telefono); if (r != null) restante = r; } catch (e) { console.error('[supplierScore] Error leyendo capacidad restante (Fase 3):', e.message); }
+    // CORRECCIÓN (01-dic-2026, auditoría final): sin fecha explícita cae en
+    // el bucket "sin-fecha" (solo para fechas de verdad irreconocibles) y
+    // nunca ve compromisos con fecha real — "esta semana" es HOY, se pasa
+    // explícito (ver mismo fix en routeCoverage.js).
+    try { const r = await capacityCommitmentManager.capacidadRestante(telefono, colocaciones.fechaMTY()); if (r != null) restante = r; } catch (e) { console.error('[supplierScore] Error leyendo capacidad restante (Fase 3):', e.message); }
     if (restante <= 0) return { valor: 0.1, explicacion: `Declaró ${capacidad.valor} unidad(es), pero ya están comprometidas con otro(s) folio(s) esta semana` };
     return { valor: 0.5 * (restante / capacidad.valor), explicacion: `Declaró capacidad potencial (${capacidad.valor} unidad(es), ${restante} todavía sin comprometer esta semana), pero sin una fecha concreta confirmada` };
   }
@@ -193,7 +197,16 @@ async function generarRanking({ origen, destino, tipoUnidad, folio } = {}, candi
     let pesoTotal = 100 + PESO_RUTA_EN_RANKING;
     let puntos = p.base.score + p.ruta.valor * 100 * (PESO_RUTA_EN_RANKING / 100);
     let tarifaComponente = null;
-    if (mediana != null && p.tarifaValor != null) {
+    // CORRECCIÓN (01-dic-2026, auditoría de seguridad operativa): mediana=0
+    // es real (un proveedor puede declarar/cerrar una tarifa de $0 — dato
+    // erróneo o un caso legítimo) y producía división entre cero →
+    // `relativo` daba NaN/Infinity, y ESE NaN se sumaba a `puntos`,
+    // corrompiendo el score final de TODOS los candidatos del ranking (se
+    // reprodujo con un caso real: 2 de 3 candidatos quedaban con
+    // score:NaN). Una mediana de $0 no es una referencia de precio útil —
+    // se trata igual que "sin tarifa conocida", nunca se inventa ni se
+    // intenta forzar un número.
+    if (mediana != null && mediana > 0 && p.tarifaValor != null) {
       // Más barato que la mediana = mejor (1.0); más caro = peor, acotado a [0,1].
       const relativo = clamp01(1 - (p.tarifaValor - mediana) / mediana);
       tarifaComponente = { valor: relativo, tarifa: p.tarifaValor, mediana, fuente: p.tarifaFuente };

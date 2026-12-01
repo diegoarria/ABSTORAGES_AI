@@ -64,8 +64,27 @@ function crear({ folio, origen, destino, tipo_unidad, fecha_carga, empresa, urge
 }
 
 const obtener = folio => db.colocaciones[folio] || null;
-const todas = () => Object.values(db.colocaciones);
+// `let` (no `const`) a propósito — ver _INTERNO_reemplazarTodas más abajo:
+// todas las funciones de este archivo (abiertas, estadisticas, ranking,
+// comparativo...) llaman a `todas()` por esta misma referencia de closure,
+// así que reasignarla aquí basta para que TODAS la usen, sin tocar cada una.
+let todas = () => Object.values(db.colocaciones);
 const abiertas = () => todas().filter(c => c.estado === 'buscando');
+
+// SOLO PARA PRUEBAS (pedido explícito del usuario, Fase 4.5, 01-dic-2026):
+// colocaciones.js no tiene función de borrado, así que no hay forma segura
+// de escribir historial de prueba en data/sofia-operacion.json y limpiarlo
+// después. Este hook permite a un script de prueba sustituir todas() por
+// datos ficticios FECHADOS en memoria, correr estadisticas()/ranking()/etc.
+// con ellos, y restaurar el original al terminar — nunca toca el archivo
+// real. JAMÁS llamar esto fuera de scripts/test-*.js.
+// Actualiza TANTO la referencia interna (de la que dependen estadisticas/
+// ranking/comparativo/etc.) COMO la propiedad exportada (de la que dependen
+// módulos externos como capacityForecasting.js que llaman colocaciones.todas()
+// directamente) — las dos deben apuntar a la misma función ficticia mientras
+// dure la prueba.
+function _INTERNO_reemplazarTodas(fn) { todas = fn; module.exports.todas = fn; }
+function _INTERNO_restaurarTodas() { const original = () => Object.values(db.colocaciones); todas = original; module.exports.todas = original; }
 
 function marcarContactado(folio, prov, ola) {
   const c = obtener(folio); if (!c) return;
@@ -215,12 +234,21 @@ function actualizarSeguimiento(folio, parche) {
 function guardarCambios() { guardar(); }
 
 // ── Desempeño de proveedores (base del ranking y de la escalera) ────────────
-function estadisticas(telefono) {
+// `{ desde, hasta }` (opcional, ISO) — FASE 4 (01-dic-2026): ventana de
+// tiempo para comparar la evolución de un proveedor (ver
+// supplierPerformanceEvolution.js), reutilizando ESTA MISMA fórmula en vez
+// de duplicarla. Sin ventana, se comporta exactamente igual que antes
+// (compatible con los ~15 llamadores existentes).
+function estadisticas(telefono, { desde, hasta } = {}) {
   const k = tel10(telefono);
+  const dDesde = desde ? new Date(desde).getTime() : -Infinity;
+  const dHasta = hasta ? new Date(hasta).getTime() : Infinity;
+  const enVentana = iso => { if (!iso) return false; const t = new Date(iso).getTime(); return t >= dDesde && t <= dHasta; };
   let contactado = 0, respondio = 0, acepto = 0, colocado = 0, cumplido = 0, retraso = 0;
   const tiempos = [];
   for (const c of todas()) {
     const p = c.proveedores[k]; if (!p) continue;
+    if (!enVentana(p.contactadoEn)) continue;
     contactado++;
     if (p.respondioEn) { respondio++; tiempos.push((new Date(p.respondioEn) - new Date(p.contactadoEn)) / 60000); }
     if (p.estado === 'acepto') acepto++;
@@ -238,7 +266,17 @@ function estadisticas(telefono) {
   const tasaAcepta = (acepto + 1) / (respondio + 2);
   const cumpl = (cumplido + 1) / (colocado + 2);
   const puntaje = +(0.4 * tasaResp + 0.2 * rapidez + 0.2 * tasaAcepta + 0.2 * cumpl).toFixed(3);
-  return { contactado, respondio, acepto, colocado, cumplido, retraso, medianaMin: mediana == null ? null : Math.round(mediana), puntaje };
+  // CORRECCIÓN CRÍTICA (01-dic-2026, auditoría de integración Fase 4.5):
+  // tasaResp/rapidez/tasaAcepta/cumpl se calculaban pero NUNCA se
+  // regresaban — solo `puntaje` (el combinado). supplierScore.js (Fase 2)
+  // lee exactamente estos 4 campos de este objeto para armar su propio
+  // score explicable; sin ellos, recibía `undefined` en cada componente y
+  // TODO el score de Fase 2 daba NaN en producción real (nunca se detectó
+  // antes porque las pruebas de Fase 2 siempre interceptaban esta función
+  // con un objeto sintético que sí traía estos campos). Se agregan sin
+  // quitar nada — compatible con los ~15 llamadores existentes que solo
+  // usaban `puntaje` y los conteos crudos.
+  return { contactado, respondio, acepto, colocado, cumplido, retraso, medianaMin: mediana == null ? null : Math.round(mediana), puntaje, tasaResp, rapidez, tasaAcepta, cumpl };
 }
 
 const puntaje = telefono => estadisticas(telefono).puntaje;
@@ -386,4 +424,5 @@ module.exports = {
   agregarDisponibilidad, disponibilidades, actualizarDisponibilidad, buscarDisponibilidadPorRuta,
   agregarSugerencia, sugerencias, resolverSugerencia, kpiBase, kpiMeta, kpiGuardar,
   normalizarDia, registrarFlota, flotaNegociada, marcarAvisoFlotaInmediato, marcarAvisoFlotaDia,
+  _INTERNO_reemplazarTodas, _INTERNO_restaurarTodas,
 };

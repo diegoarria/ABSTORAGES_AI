@@ -29,13 +29,20 @@ function parsear(texto) {
   if (!folio || !de) return null; // sin folio y ruta no es un requerimiento
   const carga = fecha(campo(t, /Cita\s+de\s+carga\s*:\s*(.+)/i));
   const descarga = fecha(campo(t, /Cita\s+de\s+descarga\s*:\s*(.+)/i));
+  // Cantidad de unidades (Fase 4.5, 01-dic-2026) — el TMS no siempre lo
+  // trae; sin este campo se asume 1 (el caso de siempre, "1 folio = 1
+  // camión"). Con 2+, server-lite.js activa la propuesta de distribución de
+  // capacityAllocation.js en vez de la escalera de un solo ganador.
+  const unidadesTxt = campo(t, /(?:No\.?\s*de\s*)?[Uu]nidades\s*:\s*(\d+)/i) || campo(t, /Cantidad\s*:\s*(\d+)/i);
+  const unidadesSolicitadas = unidadesTxt ? Math.max(1, parseInt(unidadesTxt, 10)) : 1;
+
   return {
     folio,
     cliente: titulo(campo(t, /Cliente\s*:\s*(.+)/i)),
     origen: ciudad(de[1]), destino: ciudad(de[2].split(/\r?\n/)[0]),
     origenCompleto: de[1].trim(), destinoCompleto: de[2].split(/\r?\n/)[0].trim(),
     tipo_unidad: campo(t, /Tipo\s+de\s+(?:Tractor|Unidad)\s*:\s*(.+)/i) || 'Caja 53',
-    carga, descarga,
+    carga, descarga, unidadesSolicitadas,
   };
 }
 const cuando = f => (f ? `${f.texto}${f.hora ? ' ' + f.hora : ''}` : 'por confirmar');
