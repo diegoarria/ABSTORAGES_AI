@@ -30,6 +30,32 @@ const PLANTILLAS = {
       campos: [{ key: '1', label: 'Nombre' }] },
     { sid: 'HX098ade5f03dfa87b2b294ba40b060a21', nombre: 'Presentación SOFIA a proveedores', texto: "¡Hola {{1}}! Soy SOFIA Novak, de ABSTORAGES Logistics Solutions. Te escribo para presentarme — a partir de ahora voy a ser quien coordine contigo las cargas y el seguimiento de cada viaje. Cualquier duda sobre disponibilidad, rutas o un servicio en curso, escríbeme directo por aquí.",
       campos: [{ key: '1', label: 'Nombre del proveedor' }] },
+    // Ronda de fin de semana (sábado noche / domingo mañana / domingo noche) —
+    // pedido explícito del usuario (27-nov-2026). UNA sola plantilla para
+    // las 3 ventanas — el saludo ({{2}}) es la variable que cambia según el
+    // horario — ver difusionFinDeSemana.js.
+    { sid: process.env.KAPSO_TEMPLATE_FINDE || 'disponibilidad_finde', nombre: 'Disponibilidad fin de semana', texto: "{{2}} {{1}}, soy SOFIA de ABSTORAGES. Me gustaría saber: esta semana, ¿qué días cuentas con disponibilidad de unidades, cuántas unidades puedes ofrecerme y qué rutas serían? Así te puedo conectar con nuestros clientes.",
+      campos: [{ key: '1', label: 'Nombre' }, { key: '2', label: 'Saludo (Buenas noches / Buenos días)' }] },
+    // Misma plantilla de fin de semana, pero para los proveedores con un
+    // planner humano asignado (Gabriel/Yamilet/Claudia/Abigail) — SOFIA se
+    // presenta como su asistente, igual que ya hace en las rondas 6AM/9PM.
+    // Rechazada por Meta (01-dic-2026) cuando empezaba con la variable del
+    // saludo ("Variables can't be at the start or end of the template") —
+    // ahora arranca con texto fijo "Hola", sin variable de saludo (mismo
+    // criterio que las plantillas "con planner" de difusionAsignados.js).
+    { sid: process.env.KAPSO_TEMPLATE_FINDE_PLANNER || 'disponibilidad_finde_planner', nombre: 'Disponibilidad fin de semana — con planner', texto: "Hola {{1}}, soy SOFIA, asistente de {{2}} en ABSTORAGES. Me gustaría saber: esta semana, ¿qué días cuentas con disponibilidad de unidades, cuántas unidades puedes ofrecerme y qué rutas serían? Así te puedo conectar con nuestros clientes.",
+      campos: [{ key: '1', label: 'Nombre' }, { key: '2', label: 'Nombre del planner' }] },
+    // FASE 3 — seguimiento de relación comercial (no ligado a un folio
+    // puntual), ver supplierFollowUp.js. El motivo ({{2}}) lo arma el motor
+    // de priorización según cada proveedor (ruta que cubre, capacidad libre,
+    // buen historial inactivo) — así el mensaje es contextual sin salirse de
+    // una plantilla aprobada por Meta.
+    // Corrección (01-dic-2026, auditoría de cierre): sin fallback a un
+    // nombre adivinado — mientras Meta no la apruebe y KAPSO_TEMPLATE_SEGUIMIENTO_RELACION
+    // no esté seteada, el sid queda null (mismo criterio que SID_SIN_PLANNER
+    // en difusionAsignadosManana.js) y supplierFollowUp.js no manda nada.
+    { sid: process.env.KAPSO_TEMPLATE_SEGUIMIENTO_RELACION || null, nombre: 'Seguimiento de relación comercial', texto: "Hola {{1}}, soy SOFIA de ABSTORAGES. Te escribo para saludarte y ver cómo va tu operación — {{2}}. Cualquier disponibilidad que tengas, cuéntame para tomarte en cuenta.",
+      campos: [{ key: '1', label: 'Nombre' }, { key: '2', label: 'Motivo del seguimiento (ej. "vimos que cubres Monterrey-Guadalajara")' }] },
   ],
   noa: [
     { sid: 'HXfdaff679cd6a4222201401f616bd7a05', nombre: 'Estatus de seguimiento', texto: "📦 Estatus de seguimiento. Folio {{1}}. Detalle: {{2}}. Reporte automatico de NOA, ABSTORAGES.",

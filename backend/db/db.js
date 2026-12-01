@@ -28,6 +28,151 @@ const query = (text, params) => requerirPool().query(text, params);
 
 const getClient = () => requerirPool().connect();
 
+// ─── COMPROMISOS DE CAPACIDAD (FASE 3 — lock transaccional) ─────────────────
+// Pedido explícito del usuario (01-dic-2026): evitar que la misma capacidad
+// de un proveedor se comprometa dos veces desde folios distintos al mismo
+// tiempo. `capacidad_ofrecida` sigue viviendo SOLO en contactos.js (Fase 1) —
+// esta tabla únicamente cuenta consumo contra ese número, nunca lo duplica.
+// Mismo patrón de auto-migración perezosa que asegurarColumnasContactos.
+let tablaCompromisos = null;
+function asegurarTablaCompromisos() {
+  if (!tablaCompromisos) {
+    tablaCompromisos = query(`
+      CREATE TABLE IF NOT EXISTS compromisos_capacidad (
+        id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+        folio VARCHAR(40) NOT NULL,
+        proveedor_telefono VARCHAR(20) NOT NULL,
+        semana VARCHAR(10) NOT NULL, -- 'YYYY-Www' (ISO), hora Monterrey
+        fecha VARCHAR(10),
+        origen TEXT, destino TEXT, tipo_unidad TEXT,
+        unidades INTEGER NOT NULL DEFAULT 1,
+        estado VARCHAR(20) NOT NULL DEFAULT 'reservado', -- reservado | confirmado | liberado | vencido | cancelado
+        motivo TEXT,
+        creado_en TIMESTAMPTZ DEFAULT NOW(),
+        actualizado_en TIMESTAMPTZ DEFAULT NOW(),
+        expira_en TIMESTAMPTZ
+      );
+      CREATE INDEX IF NOT EXISTS idx_compromisos_proveedor_semana ON compromisos_capacidad (proveedor_telefono, semana);
+      CREATE INDEX IF NOT EXISTS idx_compromisos_folio ON compromisos_capacidad (folio);
+    `).catch(e => { tablaCompromisos = null; throw e; });
+  }
+  return tablaCompromisos;
+}
+
+// Reserva (o confirma directo) capacidad de un proveedor para una semana,
+// dentro de una transacción con advisory lock — dos llamadas concurrentes
+// para el MISMO proveedor+semana quedan serializadas por Postgres, nunca se
+// pisan. `pg_advisory_xact_lock` se libera solo al hacer COMMIT/ROLLBACK, y
+// también si la conexión muere a medias (garantía nativa de Postgres, cubre
+// "protección frente a errores y procesos interrumpidos" sin código extra).
+async function reservarCompromisoCapacidad({ folio, proveedorTelefono, semana, fecha, origen, destino, tipoUnidad, unidades = 1, capacidadMaxima, estadoInicial = 'reservado', ttlMinutos = 60 }) {
+  await asegurarTablaCompromisos();
+  const client = await getClient();
+  try {
+    await client.query('BEGIN');
+    // Advisory lock determinístico por (proveedor, semana) — hashtext() da un
+    // entero estable para la misma cadena, así dos transacciones con el mismo
+    // proveedor+semana siempre compiten por la MISMA llave, sin importar el
+    // orden en que lleguen.
+    await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [`${proveedorTelefono}|${semana}`]);
+
+    // CORRECCIÓN (01-dic-2026, auditoría de cierre): dedup por (folio,
+    // proveedor) — si el proveedor re-confirma su oferta varias veces para
+    // el MISMO folio (mensajes repetidos en el chat), antes esto creaba una
+    // fila nueva cada vez, inflando su propio consumo de capacidad y podía
+    // disparar "capacidad_agotada" en falso contra sí mismo. Ahora, si ya
+    // hay un compromiso activo para ese folio+proveedor exacto, se regresa
+    // ese mismo en vez de duplicar.
+    const existente = await client.query(
+      `SELECT * FROM compromisos_capacidad WHERE folio = $1 AND proveedor_telefono = $2 AND estado IN ('reservado', 'confirmado') LIMIT 1`,
+      [folio, proveedorTelefono]
+    );
+    if (existente.rows[0]) {
+      await client.query('COMMIT');
+      return { ok: true, compromiso: existente.rows[0], restante: null, yaExistia: true };
+    }
+
+    let restante = null;
+    if (capacidadMaxima != null) {
+      const { rows } = await client.query(
+        `SELECT COALESCE(SUM(unidades), 0) AS comprometidas FROM compromisos_capacidad
+         WHERE proveedor_telefono = $1 AND semana = $2 AND estado IN ('reservado', 'confirmado')`,
+        [proveedorTelefono, semana]
+      );
+      const comprometidas = Number(rows[0].comprometidas);
+      restante = capacidadMaxima - comprometidas;
+      if (unidades > restante) {
+        await client.query('ROLLBACK');
+        return { ok: false, motivo: 'capacidad_agotada', comprometidas, capacidadMaxima, restante };
+      }
+    }
+
+    const expiraEn = estadoInicial === 'reservado' ? new Date(Date.now() + ttlMinutos * 60000).toISOString() : null;
+    const { rows } = await client.query(
+      `INSERT INTO compromisos_capacidad (folio, proveedor_telefono, semana, fecha, origen, destino, tipo_unidad, unidades, estado, expira_en)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING *`,
+      [folio, proveedorTelefono, semana, fecha || null, origen || null, destino || null, tipoUnidad || null, unidades, estadoInicial, expiraEn]
+    );
+    await client.query('COMMIT');
+    return { ok: true, compromiso: rows[0], restante: restante == null ? null : restante - unidades };
+  } catch (e) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw e;
+  } finally {
+    client.release();
+  }
+}
+
+async function confirmarCompromisoCapacidad(folio, proveedorTelefono) {
+  await asegurarTablaCompromisos();
+  const { rows } = await query(
+    `UPDATE compromisos_capacidad SET estado = 'confirmado', actualizado_en = NOW(), expira_en = NULL
+     WHERE folio = $1 AND proveedor_telefono = $2 AND estado = 'reservado' RETURNING *`,
+    [folio, proveedorTelefono]
+  );
+  return rows;
+}
+
+async function liberarCompromisoCapacidad({ id, folio, proveedorTelefono, proveedorExcluir, motivo, estadoNuevo = 'liberado', soloEstados = ['reservado', 'confirmado'] }) {
+  await asegurarTablaCompromisos();
+  const cond = [], vals = [];
+  if (id) { vals.push(id); cond.push(`id = $${vals.length}`); }
+  if (folio) { vals.push(folio); cond.push(`folio = $${vals.length}`); }
+  if (proveedorTelefono) { vals.push(proveedorTelefono); cond.push(`proveedor_telefono = $${vals.length}`); }
+  if (proveedorExcluir) { vals.push(proveedorExcluir); cond.push(`proveedor_telefono != $${vals.length}`); }
+  if (!cond.length) return [];
+  vals.push(soloEstados);
+  cond.push(`estado = ANY($${vals.length}::text[])`);
+  vals.push(motivo || null);
+  const { rows } = await query(
+    `UPDATE compromisos_capacidad SET estado = $${vals.length + 1}, motivo = COALESCE($${vals.length}, motivo), actualizado_en = NOW(), expira_en = NULL
+     WHERE ${cond.join(' AND ')} RETURNING *`,
+    [...vals, estadoNuevo]
+  );
+  return rows;
+}
+
+// Vence (libera) reservas provisionales cuyo plazo ya pasó — nunca toca
+// 'confirmado' (esas solo se liberan explícitamente). Se corre periódico,
+// ver capacityCommitmentManager.js.
+async function expirarCompromisosVencidos() {
+  await asegurarTablaCompromisos();
+  const { rows } = await query(
+    `UPDATE compromisos_capacidad SET estado = 'vencido', actualizado_en = NOW()
+     WHERE estado = 'reservado' AND expira_en < NOW() RETURNING *`
+  );
+  return rows;
+}
+
+async function compromisosActivos(proveedorTelefono, semana) {
+  await asegurarTablaCompromisos();
+  const { rows } = await query(
+    `SELECT * FROM compromisos_capacidad WHERE proveedor_telefono = $1 AND semana = $2 AND estado IN ('reservado', 'confirmado') ORDER BY creado_en`,
+    [proveedorTelefono, semana]
+  );
+  return rows;
+}
+
 // ─── FOLIOS ──────────────────────────────────────────────────────────────────
 
 async function crearFolio(data) {
@@ -155,10 +300,25 @@ async function buscarOCrearCliente({ razon_social, rfc, telefono, email }) {
 let columnasContactos = null;
 function asegurarColumnasContactos() {
   if (!columnasContactos) {
-    columnasContactos = query('ALTER TABLE contactos ADD COLUMN IF NOT EXISTS rutas TEXT, ADD COLUMN IF NOT EXISTS unidades TEXT, ADD COLUMN IF NOT EXISTS tarifas TEXT, ADD COLUMN IF NOT EXISTS rfc TEXT, ADD COLUMN IF NOT EXISTS estatus TEXT, ADD COLUMN IF NOT EXISTS prioridad TEXT, ADD COLUMN IF NOT EXISTS exigencia_calidad TEXT, ADD COLUMN IF NOT EXISTS sla_urgencia TEXT, ADD COLUMN IF NOT EXISTS perfil_relacion TEXT, ADD COLUMN IF NOT EXISTS perfil_actualizado TIMESTAMPTZ, ADD COLUMN IF NOT EXISTS planner_asignado TEXT')
+    // perfil_operativo (FASE 1 — SOFIA AI Phase 1, 01-dic-2026): memoria
+    // estructurada de proveedor (flota/capacidad/rutas direccionales/tarifas
+    // históricas, cada dato con metadatos de confianza) — ver
+    // backend/services/contactos.js. Un solo TEXT con JSON serializado,
+    // mismo criterio que ya usa "tarifas" aquí mismo — nunca una tabla nueva
+    // para esto, para no romper el patrón de auto-migración perezosa.
+    columnasContactos = query('ALTER TABLE contactos ADD COLUMN IF NOT EXISTS rutas TEXT, ADD COLUMN IF NOT EXISTS unidades TEXT, ADD COLUMN IF NOT EXISTS tarifas TEXT, ADD COLUMN IF NOT EXISTS rfc TEXT, ADD COLUMN IF NOT EXISTS estatus TEXT, ADD COLUMN IF NOT EXISTS prioridad TEXT, ADD COLUMN IF NOT EXISTS exigencia_calidad TEXT, ADD COLUMN IF NOT EXISTS sla_urgencia TEXT, ADD COLUMN IF NOT EXISTS perfil_relacion TEXT, ADD COLUMN IF NOT EXISTS perfil_actualizado TIMESTAMPTZ, ADD COLUMN IF NOT EXISTS planner_asignado TEXT, ADD COLUMN IF NOT EXISTS perfil_operativo TEXT, ADD COLUMN IF NOT EXISTS ultimo_seguimiento_relacion_en TIMESTAMPTZ')
       .catch(e => { columnasContactos = null; throw e; });
   }
   return columnasContactos;
+}
+
+// FASE 1 — memoria operativa estructurada del proveedor (ver
+// backend/services/contactos.js, que arma y mezcla el JSON; aquí solo se
+// persiste/lee, igual que actualizarPerfilRelacion de al lado).
+async function actualizarPerfilOperativo(id, perfilJson) {
+  await asegurarColumnasContactos();
+  const { rows } = await query('UPDATE contactos SET perfil_operativo = $1 WHERE id = $2 RETURNING *', [JSON.stringify(perfilJson), id]);
+  return rows[0] || null;
 }
 
 async function upsertContacto({ agente, tipo, nombre_completo, telefono, email, empresa, tipo_carga, notas, rutas, unidades, resumen_interaccion, canal, rfc, estatus, prioridad, exigencia_calidad, sla_urgencia }) {
@@ -253,6 +413,34 @@ async function buscarContactoPorTelefono(telefono, agente) {
     [rows[0].id]
   );
   return { ...rows[0], interacciones };
+}
+
+// FASE 3 — marca cuándo fue el último seguimiento "de relación" (no
+// transaccional de un folio) que se le mandó a este proveedor, para no
+// mandarle otro antes de SOFIA_SEGUIMIENTO_RELACION_MIN_DIAS (ver
+// supplierFollowUp.js).
+async function marcarSeguimientoRelacion(id) {
+  await asegurarColumnasContactos();
+  const { rows } = await query('UPDATE contactos SET ultimo_seguimiento_relacion_en = NOW() WHERE id = $1 RETURNING *', [id]);
+  return rows[0] || null;
+}
+
+// CORRECCIÓN (01-dic-2026, auditoría de cierre): versión atómica para evitar
+// seguimientos duplicados bajo EJECUCIONES SIMULTÁNEAS (dos tick() corriendo
+// a la vez, o un disparo manual que coincide con el automático). El
+// UPDATE...WHERE es una sola sentencia — Postgres la ejecuta de forma
+// atómica, así que de dos llamadas concurrentes para el MISMO contacto solo
+// UNA actualiza la fila (la otra ve 0 filas afectadas porque la condición ya
+// dejó de cumplirse) y sabe que "perdió" la carrera, sin lock explícito.
+async function marcarSeguimientoRelacionSiCorresponde(id, minDiasFrecuencia) {
+  await asegurarColumnasContactos();
+  const { rows } = await query(
+    `UPDATE contactos SET ultimo_seguimiento_relacion_en = NOW()
+     WHERE id = $1 AND (ultimo_seguimiento_relacion_en IS NULL OR ultimo_seguimiento_relacion_en < NOW() - ($2 || ' days')::interval)
+     RETURNING *`,
+    [id, minDiasFrecuencia]
+  );
+  return rows[0] || null; // null = alguien más ya lo marcó justo antes (perdió la carrera)
 }
 
 async function actualizarPerfilRelacion(id, texto) {
@@ -405,6 +593,7 @@ module.exports = {
   obtenerContactoDetalle,
   buscarContactoPorTelefono,
   actualizarPerfilRelacion,
+  actualizarPerfilOperativo,
   eliminarContacto,
   obtenerProveedoresPorRuta,
   obtenerProveedoresRecurrentes,
@@ -416,4 +605,8 @@ module.exports = {
   obtenerHistorialConversacion,
   crearAlerta,
   obtenerMetricas,
+  // FASE 3 — compromisos de capacidad (lock transaccional)
+  asegurarTablaCompromisos, reservarCompromisoCapacidad, confirmarCompromisoCapacidad,
+  liberarCompromisoCapacidad, expirarCompromisosVencidos, compromisosActivos,
+  marcarSeguimientoRelacion, marcarSeguimientoRelacionSiCorresponde,
 };

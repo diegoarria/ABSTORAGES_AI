@@ -24,6 +24,8 @@ const saraProactivo = require('./saraProactivo');
 const folioContexto = require('./folioContexto');
 const difusionGeneral = require('./difusionGeneral');
 const avisoPlannerDisponibilidad = require('./avisoPlannerDisponibilidad');
+const supplierScore = require('./supplierScore'); // FASE 2 — Supplier Score & Smart Matching
+const capacityCommitmentManager = require('./capacityCommitmentManager'); // FASE 3 — compromisos de capacidad
 let _ultimoAvisoTarifa = new Map(); // teléfono → ts, evita mandar 5 correos si el proveedor insiste en varios mensajes seguidos
 
 const OLA_TAM         = Number(process.env.SOFIA_ESCALERA_TAMANO || 3);
@@ -50,10 +52,32 @@ function ordenDe(c) {
 
 // ── Alta de una búsqueda de unidad ──────────────────────────────────────────
 // candidatos = proveedores ya filtrados por ruta y unidad
-function iniciarBusqueda(lead, candidatos) {
-  const pendientes = candidatos
-    .map(p => ({ id: p.id, nombre: p.nombre, telefono: p.telefono, puntaje: colocaciones.puntaje(p.telefono) }))
-    .sort((a, b) => b.puntaje - a.puntaje);
+// FASE 2 (01-dic-2026): el orden de contacto ahora lo decide supplierScore.generarRanking
+// (cumplimiento + incidencias + tiempo de respuesta + confirmaciones +
+// disponibilidad + coincidencia exacta de ruta + tarifa) en vez del puntaje
+// operativo simple de colocaciones.js. Si el ranking de Fase 2 falla por
+// cualquier motivo, cae al criterio anterior (colocaciones.puntaje) — nunca
+// se queda sin contactar a nadie por un error ahí.
+async function rankearCandidatos(candidatos, { origen, destino, tipoUnidad } = {}) {
+  try {
+    const rankeados = await supplierScore.generarRanking({ origen, destino, tipoUnidad }, candidatos.map(p => ({ id: p.id, nombre: p.nombre, telefono: p.telefono, rutas: p.rutas || '' })));
+    const porTel = new Map(rankeados.map(r => [colocaciones.tel10(r.telefono), r]));
+    return candidatos
+      .map(p => {
+        const r = porTel.get(colocaciones.tel10(p.telefono));
+        return { id: p.id, nombre: p.nombre, telefono: p.telefono, rutas: p.rutas || '', puntaje: (r ? r.score : 0) / 100, rankingExplicacion: r ? r.explicacion : null };
+      })
+      .sort((a, b) => b.puntaje - a.puntaje);
+  } catch (e) {
+    console.error('[sofiaOperacion] Error en ranking de Fase 2, se usa el puntaje operativo simple de respaldo:', e.message);
+    return candidatos
+      .map(p => ({ id: p.id, nombre: p.nombre, telefono: p.telefono, rutas: p.rutas || '', puntaje: colocaciones.puntaje(p.telefono) }))
+      .sort((a, b) => b.puntaje - a.puntaje);
+  }
+}
+
+async function iniciarBusqueda(lead, candidatos) {
+  const pendientes = await rankearCandidatos(candidatos, { origen: lead.origen, destino: lead.destino, tipoUnidad: lead.tipo_unidad });
   const yaExistia = !!colocaciones.obtener(lead.folio);
   const c = colocaciones.crear({
     folio: lead.folio, origen: lead.origen, destino: lead.destino, tipo_unidad: lead.tipo_unidad,
@@ -62,11 +86,11 @@ function iniciarBusqueda(lead, candidatos) {
     urgente: !!lead.urgente || /urgente/i.test(String(lead.requisitos || '')), exigencia_calidad: lead.exigencia_calidad, pendientes,
   });
   if (!c || yaExistia) return c;
-  lanzarOla(c.folio);
+  await lanzarOla(c.folio);
   return c;
 }
 
-function lanzarOla(folio) {
+async function lanzarOla(folio) {
   const c = colocaciones.obtener(folio);
   if (!c || c.estado !== 'buscando' || !c.pendientes.length) return false;
   if (agentPause.estaPausado('sofia')) return false;
@@ -82,7 +106,11 @@ function lanzarOla(folio) {
   // al ahí se va, a lograrlo" — en vez de contactar OLA_TAM proveedores por
   // ola, contacta al doble de golpe para cerrar más rápido.
   const tamOla = c.urgente ? OLA_TAM * 2 : OLA_TAM;
-  const siguientes = [...c.pendientes].sort((a, b) => colocaciones.puntaje(b.telefono) - colocaciones.puntaje(a.telefono)).slice(0, tamOla);
+  // Se re-rankea en cada ola (no se usa el score ya guardado en pendientes):
+  // el historial/disponibilidad de un proveedor pudo cambiar desde que se
+  // creó la búsqueda — mismo criterio que ya aplicaba el puntaje() anterior.
+  const pendientesRankeados = await rankearCandidatos(c.pendientes, { origen: c.origen, destino: c.destino, tipoUnidad: c.tipo_unidad });
+  const siguientes = pendientesRankeados.slice(0, tamOla);
   siguientes.forEach(p => colocaciones.marcarContactado(folio, p, ola));
   const orden = ordenDe(c);
   feed({ tipo: 'CONTACTANDO_PROVEEDORES', mensaje: `${c.urgente ? '🔴 URGENTE — ' : ''}Folio ${folio} (${ruta(c)}) — ola ${ola}: SOFIA contactó a ${siguientes.map(p => p.nombre).join(', ')}${c.pendientes.length ? ` · quedan ${c.pendientes.length} en espera` : ''}`, metadata: { folio, ola, urgente: c.urgente } });
@@ -143,8 +171,19 @@ function procesarSenales({ telefono, nombre, respuesta }) {
     if (of && typeof of.disponible === 'boolean') {
       const r = colocaciones.registrarOferta(telefono, of);
       if (r) {
-        if (of.disponible) avisarOferta(r.folio, quien);
-        else feed({ tipo: 'OFERTA', mensaje: `Folio ${r.folio}: ${quien} no tiene unidad disponible` });
+        if (of.disponible) {
+          avisarOferta(r.folio, quien);
+          // FASE 3 — reserva PROVISIONAL de capacidad mientras se espera
+          // aprobación humana (ver capacityCommitmentManager.js). Si no hay
+          // techo declarado para este proveedor, nunca bloquea — solo queda
+          // registrado. Se vence solo (TTL) si nadie aprueba a tiempo.
+          const col = colocaciones.obtener(r.folio);
+          if (col) {
+            capacityCommitmentManager.reservarCapacidad({ folio: r.folio, proveedorTelefono: telefono, fecha: col.fecha_carga, origen: col.origen, destino: col.destino, tipoUnidad: col.tipo_unidad, unidades: 1, estadoInicial: 'reservado' })
+              .then(res => { if (!res.ok) feed({ tipo: 'FLOTA_PROVEEDOR', mensaje: `Folio ${r.folio}: la oferta de ${quien} llega con la capacidad semanal declarada ya comprometida por otro(s) folio(s) — revisar antes de asignar` }); })
+              .catch(e => console.error('[sofiaOperacion] Error reservando capacidad (Fase 3):', e.message));
+          }
+        } else feed({ tipo: 'OFERTA', mensaje: `Folio ${r.folio}: ${quien} no tiene unidad disponible` });
       }
     }
 
@@ -262,6 +301,52 @@ function procesarSenales({ telefono, nombre, respuesta }) {
     const rp = json(respuesta, 'RECLAMO_PAGO');
     if (rp) escalarReclamoPago({ telefono, nombre, resumen: rp.resumen });
 
+    // Negociación proactiva de flota propia — pedido explícito del usuario
+    // (27-nov-2026): cuando un proveedor que dijo "no tengo unidades" resulta
+    // que sí tiene flota propia, se guarda cuántas unidades maneja (solo
+    // informativo por ahora) y, si además ya dio los días de la semana en
+    // que se libera, se guarda el patrón semanal y se avisa a los 4 planners
+    // de una vez — más el recordatorio recurrente cada día que le toque
+    // (ver recordatorioFlotaNegociada.js).
+    const fp = json(respuesta, 'FLOTA_PROVEEDOR');
+    if (fp && fp.total_unidades != null) {
+      feed({ tipo: 'FLOTA_PROVEEDOR', mensaje: `${quien} dice que maneja ${fp.total_unidades} unidad(es) propias — SOFIA está negociando que libere alguna para nuestros clientes` });
+      // FASE 1 — también queda en el perfil operativo estructurado del
+      // proveedor (contactos.js), no solo en el flujo de negociación puntual.
+      // Si el número todavía no está autorizado en Base de Datos, se guarda
+      // como prospecto en vez de perderse (ver prospectosProveedor.js).
+      prospectosProveedor.registrarOActualizar(telefono, 'sofia', quien, { flota_total: fp.total_unidades }, { confianza: 'declarado', fuente: 'Conversación WhatsApp — "no tengo unidades" → negociación de flota' })
+        .catch(e => console.error('[sofiaOperacion] Error actualizando perfil operativo (flota_total):', e.message));
+    }
+
+    // FASE 1 (pedido explícito del usuario, 01-dic-2026) — generalización de
+    // la extracción: cualquier dato de flota/capacidad/rutas/tarifas que el
+    // proveedor mencione en CUALQUIER conversación, no solo en el flujo de
+    // "no tengo unidades". Ver sofia-prompt.js, sección "Perfil operativo del
+    // proveedor" y contactos.actualizarPerfilOperativo (merge con metadatos
+    // de confianza, nunca degrada un dato confirmado, nunca pierde historial).
+    const pp = json(respuesta, 'PERFIL_PROVEEDOR_ACTUALIZADO');
+    if (pp && typeof pp === 'object') {
+      prospectosProveedor.registrarOActualizar(telefono, 'sofia', quien, pp, { confianza: 'declarado', fuente: 'Conversación WhatsApp con el proveedor' })
+        .then(r => {
+          if (r.tipo === 'contacto') feed({ tipo: 'PERFIL_PROVEEDOR', mensaje: `${quien} actualizó datos de su operación (flota/capacidad/rutas/tarifas) — ya quedó en su perfil` });
+          else feed({ tipo: 'PERFIL_PROVEEDOR', mensaje: `${quien} (número aún no registrado en Base de Datos) dio datos de su operación — quedaron guardados como prospecto pendiente de vincular` });
+        })
+        .catch(e => console.error('[sofiaOperacion] Error actualizando perfil operativo:', e.message));
+    }
+
+    const lu = json(respuesta, 'LIBERACION_UNIDADES');
+    if (lu && Array.isArray(lu.dias) && lu.dias.length) {
+      const f = colocaciones.registrarFlota({ telefono, nombre: quien, total_unidades: fp?.total_unidades, dias: lu.dias, notas: lu.notas });
+      if (f) {
+        feed({ tipo: 'FLOTA_PROVEEDOR', mensaje: `${quien} libera unidad(es) propias los días: ${f.dias.join(', ')}${f.total_unidades != null ? ` (${f.total_unidades} unidad(es) en total)` : ''} — se avisó a los 4 planners`, metadata: { id: f.id } });
+        if (!f.avisoInmediatoEn) {
+          colocaciones.marcarAvisoFlotaInmediato(f.id);
+          avisoPlannerDisponibilidad.avisarTodosLosPlanners(f).catch(e => console.error('[sofiaOperacion] Error avisando a planners (flota negociada):', e.message));
+        }
+      }
+    }
+
     const sg = json(respuesta, 'SUGERENCIA_PROVEEDOR');
     if (sg) {
       const s = colocaciones.agregarSugerencia({ telefono, nombre, tipo: sg.tipo, valor: sg.valor });
@@ -274,6 +359,7 @@ function procesarSenales({ telefono, nombre, respuesta }) {
 const RECLAMO_A = ['manuel', 'rafael']; // claves en backend/data/staff-contacts.json
 const _ultimoReclamo = new Map();       // teléfono → ts (evita avisar 5 veces por 5 mensajes seguidos)
 const contactosSvc = require('./contactos');
+const prospectosProveedor = require('./prospectosProveedor');
 function escalarReclamoPago({ telefono, nombre, resumen }) {
   const k = colocaciones.tel10(telefono);
   if (Date.now() - (_ultimoReclamo.get(k) || 0) < 15 * 60 * 1000) return; // ya avisado hace poco
@@ -450,6 +536,10 @@ function detenerBusquedaPorEquipo(folio, quien) {
   if (antes.estado !== 'buscando') return { ok: false, motivo: 'no_estaba_buscando', estado: antes.estado };
   colocaciones.detenerBusqueda(folio, `${quien || 'el equipo'} avisó que ya consiguieron unidad`);
   feed({ tipo: 'BUSQUEDA_DETENIDA', mensaje: `Folio ${folio}: ${quien || 'el equipo'} avisó que ya consiguieron unidad por su cuenta — SOFIA dejó de contactar proveedores y no manda más plantillas para este folio` });
+  // FASE 3 — libera cualquier reserva provisional de capacidad que hubiera
+  // quedado pendiente para este folio (ningún proveedor fue confirmado
+  // todavía, el folio seguía en "buscando").
+  capacityCommitmentManager.liberarCapacidad({ folio, motivo: 'búsqueda detenida por el equipo' }).catch(e => console.error('[sofiaOperacion] Error liberando capacidad (Fase 3):', e.message));
   return { ok: true };
 }
 
@@ -462,6 +552,27 @@ async function aprobar(folio, { tel, manual, precio, aprobadoPor }) {
   if (tel && !p) throw new Error('Ese proveedor no está en la búsqueda de este folio');
   const nombre = p?.nombre || String(manual || '').trim();
   if (!nombre) throw new Error('Indica el proveedor');
+
+  // FASE 3 — promueve la reserva provisional (si la hubo, de cuando el
+  // proveedor ofreció unidad en chat) a confirmada; si no había ninguna
+  // (aprobación directa, sin pasar por una oferta), crea el compromiso
+  // confirmado de una vez, respetando el mismo tope de capacidad declarada.
+  // "No permitir sobreasignaciones": si de verdad no le queda capacidad
+  // declarada, esto se detiene aquí — nunca cierra un folio de más.
+  if (tel) {
+    const promovidos = await capacityCommitmentManager.confirmarCapacidad(folio, tel);
+    if (!promovidos.length) {
+      const r = await capacityCommitmentManager.reservarCapacidad({ folio, proveedorTelefono: tel, fecha: c.fecha_carga, origen: c.origen, destino: c.destino, tipoUnidad: c.tipo_unidad, unidades: 1, estadoInicial: 'confirmado' });
+      if (!r.ok) throw new Error(`No se puede asignar: ${nombre} ya tiene comprometida toda su capacidad declarada esta semana (${r.comprometidas}/${r.capacidadMaxima}). Revísalo manualmente antes de forzarlo.`);
+    }
+    // Las reservas PROVISIONALES de OTROS proveedores que también ofrecieron
+    // para este folio ya no hacen falta — se liberan para que su capacidad
+    // quede libre para otros folios. soloEstados:['reservado'] es crítico:
+    // nunca debe tocar el compromiso 'confirmado' que se acaba de crear arriba.
+    capacityCommitmentManager.liberarCapacidad({ folio, proveedorExcluir: tel, motivo: `folio colocado con ${nombre}`, soloEstados: ['reservado'] })
+      .catch(e => console.error('[sofiaOperacion] Error liberando capacidad de otros proveedores (Fase 3):', e.message));
+  }
+
   colocaciones.asignar(folio, { tel: tel || null, nombre, precio: precio ?? p?.oferta?.precio ?? null, aprobadoPor });
   const g = colocaciones.obtener(folio).ganador;
   feed({ tipo: 'PROVEEDOR_GANADOR', mensaje: `✅ Folio ${folio} COLOCADO con ${nombre}${g.precio ? ' a ' + pesos(g.precio) : ''} (aprobó ${aprobadoPor || 'el equipo'})`, metadata: { folio } });
@@ -576,7 +687,7 @@ function tickBusqueda(c) {
     // pedido explícito del usuario (26-oct-2026), no esperar lo mismo que a
     // un cliente estándar.
     const esperaOla = c.urgente ? ESPERA_OLA_MIN / 2 : ESPERA_OLA_MIN;
-    if (!c.ultimaOlaEn || nadieActivo || minDesde(c.ultimaOlaEn) >= esperaOla) lanzarOla(c.folio);
+    if (!c.ultimaOlaEn || nadieActivo || minDesde(c.ultimaOlaEn) >= esperaOla) lanzarOla(c.folio).catch(e => console.error('[sofiaOperacion] Error lanzando ola:', e.message));
   } else if (provs.length && provs.every(p => ['rechazo', 'sin_respuesta'].includes(p.estado))) {
     colocaciones.cambiarEstado(c.folio, 'sin_unidad');
     feed({ tipo: 'SIN_UNIDAD', mensaje: `Folio ${c.folio} (${ruta(c)}): ningún proveedor tiene unidad — revisar manualmente` });

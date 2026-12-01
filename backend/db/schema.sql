@@ -220,6 +220,37 @@ CREATE TABLE IF NOT EXISTS contactos (
 ALTER TABLE contactos ADD COLUMN IF NOT EXISTS rutas TEXT;
 ALTER TABLE contactos ADD COLUMN IF NOT EXISTS unidades TEXT;
 ALTER TABLE contactos ADD COLUMN IF NOT EXISTS tarifas TEXT;
+-- FASE 1 — SOFIA AI Phase 1 (01-dic-2026): memoria operativa estructurada del
+-- proveedor (flota/capacidad/rutas direccionales/tarifas históricas, cada
+-- dato con metadatos de confianza) — JSON serializado, ver contactos.js.
+-- Nota: igual que perfil_relacion/planner_asignado, la migración real que
+-- corre sola en producción es la de db.js (asegurarColumnasContactos) — esta
+-- línea es solo para que un `aplicarSchema()` desde cero quede completo.
+ALTER TABLE contactos ADD COLUMN IF NOT EXISTS perfil_operativo TEXT;
+-- FASE 3 (01-dic-2026): último seguimiento de relación comercial (no ligado
+-- a un folio puntual) — ver supplierFollowUp.js.
+ALTER TABLE contactos ADD COLUMN IF NOT EXISTS ultimo_seguimiento_relacion_en TIMESTAMPTZ;
+
+-- ─── COMPROMISOS DE CAPACIDAD (FASE 3 — lock transaccional) ──────────────────
+-- La migración real que corre sola en producción es la de db.js
+-- (asegurarTablaCompromisos) — esta sección es solo para que un
+-- aplicarSchema() desde cero quede completo.
+CREATE TABLE IF NOT EXISTS compromisos_capacidad (
+  id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+  folio VARCHAR(40) NOT NULL,
+  proveedor_telefono VARCHAR(20) NOT NULL,
+  semana VARCHAR(10) NOT NULL,
+  fecha VARCHAR(10),
+  origen TEXT, destino TEXT, tipo_unidad TEXT,
+  unidades INTEGER NOT NULL DEFAULT 1,
+  estado VARCHAR(20) NOT NULL DEFAULT 'reservado',
+  motivo TEXT,
+  creado_en TIMESTAMPTZ DEFAULT NOW(),
+  actualizado_en TIMESTAMPTZ DEFAULT NOW(),
+  expira_en TIMESTAMPTZ
+);
+CREATE INDEX IF NOT EXISTS idx_compromisos_proveedor_semana ON compromisos_capacidad (proveedor_telefono, semana);
+CREATE INDEX IF NOT EXISTS idx_compromisos_folio ON compromisos_capacidad (folio);
 
 -- ─── INTERACCIONES (bitácora por contacto, puede haber de varios agentes) ────
 CREATE TABLE IF NOT EXISTS interacciones (

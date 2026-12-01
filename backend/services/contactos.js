@@ -190,6 +190,228 @@ async function guardarPerfilRelacion(id, texto) {
   guardarDisco();
 }
 
+// ── FASE 1 (SOFIA AI Phase 1, pedido explícito del usuario, 01-dic-2026) ────
+// Memoria operativa ESTRUCTURADA del proveedor — extiende el perfil que ya
+// vive en `cache`/Postgres (este mismo archivo), nunca un store paralelo.
+// Un solo campo nuevo, `perfil_operativo` (JSON serializado en Postgres,
+// objeto plano en el archivo), con esta forma:
+//   {
+//     flota_total: CampoDato|null,
+//     capacidad_semanal_potencial: CampoDato|null,
+//     capacidad_ofrecida: CampoDato|null,
+//     unidades_reservadas: CampoDato|null,
+//     unidades_confirmadas: CampoDato|null,
+//     rutas: [{ origen, destino, frecuencia, ...metadatos de CampoDato }],
+//     tarifas: [{ origen, destino, tarifa, ...metadatos de CampoDato }],
+//   }
+// CampoDato = { valor, confianza, obtenido_en, actualizado_en, fuente, historial? }
+//
+// Reglas (pedidas explícitamente):
+// - confianza ∈ declarado | confirmado | inferido | pendiente_verificar | vencido
+// - nunca se sobreescribe un dato de más confianza con uno de menos (ver
+//   RANGO_CONFIANZA) — ej. jamás un "confirmado" se pisa con un "inferido".
+// - "vencido" nunca se escribe a mano: se calcula al LEER (confianzaEfectiva),
+//   para no perder el dato original cuando simplemente se puso viejo.
+// - nunca se pierde historial: al reemplazar un campo escalar, el valor
+//   anterior se guarda en su `historial` (tope 10) en vez de desaparecer.
+// - si el valor nuevo contradice al anterior (mismo campo, valor distinto,
+//   ninguno "vencido"), se marca `contradiccion_con_valor_anterior` en vez de
+//   fallar o perder el dato — el equipo/el modelo lo puede ver y decidir.
+const CONFIANZAS = ['confirmado', 'declarado', 'inferido', 'pendiente_verificar', 'vencido'];
+const RANGO_CONFIANZA = { confirmado: 3, declarado: 2, inferido: 1, pendiente_verificar: 0, vencido: -1 };
+const DIAS_VENCIMIENTO_DATO = Number(process.env.SOFIA_DIAS_VENCIMIENTO_DATO || 90);
+
+function perfilOperativoVacio() {
+  return { flota_total: null, capacidad_semanal_potencial: null, capacidad_ofrecida: null, unidades_reservadas: null, unidades_confirmadas: null, rutas: [], tarifas: [] };
+}
+
+function parsearPerfilOperativo(raw) {
+  if (!raw) return perfilOperativoVacio();
+  const obj = typeof raw === 'string' ? (() => { try { return JSON.parse(raw); } catch { return null; } })() : raw;
+  if (!obj || typeof obj !== 'object') return perfilOperativoVacio();
+  return { ...perfilOperativoVacio(), ...obj, rutas: Array.isArray(obj.rutas) ? obj.rutas : [], tarifas: Array.isArray(obj.tarifas) ? obj.tarifas : [] };
+}
+
+function campoDato(valor, { confianza = 'declarado', fuente = null } = {}) {
+  const ahora = new Date().toISOString();
+  return { valor, confianza: CONFIANZAS.includes(confianza) ? confianza : 'declarado', obtenido_en: ahora, actualizado_en: ahora, fuente: fuente || null };
+}
+
+// confianza "de verdad" de un campo ya guardado — un dato con más de
+// DIAS_VENCIMIENTO_DATO sin actualizarse se trata como vencido al leerlo,
+// sin tocar lo que quedó escrito (así no se pierde cuándo se obtuvo de
+// verdad ni con qué confianza se declaró en su momento).
+function confianzaEfectiva(campo) {
+  if (!campo) return null;
+  const dias = (Date.now() - new Date(campo.actualizado_en).getTime()) / 86400000;
+  return dias > DIAS_VENCIMIENTO_DATO ? 'vencido' : campo.confianza;
+}
+
+// Reemplaza un campo escalar del perfil, sin degradar confianza y sin perder
+// historial. Regresa el perfil (mutado) — el llamador decide cuándo guardar.
+// El modelo manda JSON, pero nada garantiza que "15" venga como número y no
+// como texto (o "15 unidades") — se normaliza a número cuando se puede, para
+// no mezclar tipos distintos del mismo campo a lo largo del tiempo; si no se
+// puede (el modelo mandó algo raro), se conserva el valor tal cual en vez de
+// descartarlo, para no perder el dato por un problema de formato.
+function aNumeroSiAplica(v) {
+  if (typeof v === 'number') return v;
+  const m = String(v).match(/-?\d+(\.\d+)?/);
+  return m ? Number(m[0]) : v;
+}
+
+function actualizarCampoEscalarPerfil(perfil, clave, valorNuevoCrudo, meta) {
+  if (valorNuevoCrudo == null || valorNuevoCrudo === '') return perfil;
+  const valorNuevo = aNumeroSiAplica(valorNuevoCrudo);
+  const actual = perfil[clave];
+  const actualVencido = actual && confianzaEfectiva(actual) === 'vencido';
+  // Nunca degradar: un "confirmado"/"declarado" vigente no se pisa con algo
+  // de menos confianza (ej. "inferido") — salvo que ya esté vencido, donde
+  // cualquier dato fresco es mejor que uno viejo.
+  if (actual && !actualVencido && RANGO_CONFIANZA[(meta && meta.confianza) || 'declarado'] < RANGO_CONFIANZA[actual.confianza]) {
+    return perfil;
+  }
+  const nuevo = campoDato(valorNuevo, meta);
+  if (actual) {
+    nuevo.obtenido_en = actual.obtenido_en; // "obtenido_en" = primera vez que se supo este TIPO de dato, no se mueve
+    if (String(actual.valor) !== String(valorNuevo) && !actualVencido) nuevo.contradiccion_con_valor_anterior = actual.valor;
+    nuevo.historial = [...(actual.historial || []), { valor: actual.valor, confianza: actual.confianza, actualizado_en: actual.actualizado_en, fuente: actual.fuente }].slice(-10);
+  }
+  perfil[clave] = nuevo;
+  return perfil;
+}
+
+// Rutas y tarifas son por (origen, destino) DIRECCIONAL — "Monterrey→CDMX" y
+// "CDMX→Monterrey" son entradas distintas a propósito (pedido explícito del
+// usuario: nunca asumir ambos sentidos porque solo mencionó uno).
+const normTxt = s => String(s || '').trim().toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '');
+function upsertEntradaDireccional(lista, { origen, destino, ...resto }, meta) {
+  if (!origen || !destino) return lista;
+  if (resto.tarifa != null) resto.tarifa = aNumeroSiAplica(resto.tarifa);
+  const idx = lista.findIndex(r => normTxt(r.origen) === normTxt(origen) && normTxt(r.destino) === normTxt(destino));
+  if (idx === -1) {
+    const ahora = new Date().toISOString();
+    lista.push({ origen: String(origen).slice(0, 80), destino: String(destino).slice(0, 80), ...resto, confianza: (meta && meta.confianza) || 'declarado', obtenido_en: ahora, actualizado_en: ahora, fuente: (meta && meta.fuente) || null });
+    return lista;
+  }
+  const actual = lista[idx];
+  const actualVencido = confianzaEfectiva(actual) === 'vencido';
+  if (!actualVencido && RANGO_CONFIANZA[(meta && meta.confianza) || 'declarado'] < RANGO_CONFIANZA[actual.confianza]) return lista;
+  lista[idx] = { ...actual, ...resto, confianza: (meta && meta.confianza) || 'declarado', actualizado_en: new Date().toISOString(), fuente: (meta && meta.fuente) || actual.fuente };
+  return lista;
+}
+
+async function obtenerPerfilOperativo(telefono, agente) {
+  const contacto = await buscarPorTelefono(telefono, agente);
+  if (!contacto) return null;
+  return parsearPerfilOperativo(contacto.perfil_operativo);
+}
+
+// Mezcla `cambios` (lo que la conversación acaba de revelar) dentro del
+// perfil ya guardado del proveedor y persiste. `cambios` solo trae las
+// claves que de verdad se supieron en ESTE turno — nunca manda null/vacío
+// para "no sé". No crea el contacto si no existe (pedido explícito del
+// usuario: extender lo que ya hay, no inventar altas por su cuenta).
+async function _actualizarPerfilOperativoInterno(telefono, agente, cambios, meta = {}) {
+  const contacto = await buscarPorTelefono(telefono, agente);
+  if (!contacto) return null;
+  const perfil = parsearPerfilOperativo(contacto.perfil_operativo);
+  for (const clave of ['flota_total', 'capacidad_semanal_potencial', 'capacidad_ofrecida', 'unidades_reservadas', 'unidades_confirmadas']) {
+    if (cambios[clave] != null) actualizarCampoEscalarPerfil(perfil, clave, cambios[clave], meta);
+  }
+  if (Array.isArray(cambios.rutas)) for (const r of cambios.rutas) upsertEntradaDireccional(perfil.rutas, r, meta);
+  if (Array.isArray(cambios.tarifas)) for (const t of cambios.tarifas) upsertEntradaDireccional(perfil.tarifas, t, meta);
+
+  if (USA_DB) {
+    try { const r = await db.actualizarPerfilOperativo(contacto.id, perfil); if (r) return perfil; }
+    catch (e) { console.error('[Contactos] Postgres falló guardando perfil operativo, cae a archivo:', e.message); }
+  }
+  const c = cache.find(x => x.id === contacto.id);
+  if (c) { c.perfil_operativo = perfil; guardarDisco(); }
+  return perfil;
+}
+
+// Fusiona un perfil YA ARMADO (con su propia confianza/historial por campo —
+// ej. el de un prospecto que se está vinculando a un proveedor existente,
+// ver prospectosProveedor.js) dentro del perfil actual del contacto, campo
+// por campo, respetando la misma regla de "nunca degradar confianza" que
+// actualizarCampoEscalarPerfil. A diferencia de actualizarPerfilOperativo,
+// aquí CADA campo trae su propia confianza/fuente (no una sola meta para
+// todos), porque cada dato del prospecto pudo haberse obtenido en momentos y
+// con confianza distintos.
+async function _fusionarPerfilOperativoCompletoInterno(telefono, agente, perfilExterno) {
+  const contacto = await buscarPorTelefono(telefono, agente);
+  if (!contacto) return null;
+  const perfil = parsearPerfilOperativo(contacto.perfil_operativo);
+  for (const clave of ['flota_total', 'capacidad_semanal_potencial', 'capacidad_ofrecida', 'unidades_reservadas', 'unidades_confirmadas']) {
+    const campo = perfilExterno[clave];
+    if (campo && campo.valor != null) actualizarCampoEscalarPerfil(perfil, clave, campo.valor, { confianza: campo.confianza, fuente: campo.fuente });
+  }
+  for (const r of perfilExterno.rutas || []) upsertEntradaDireccional(perfil.rutas, r, { confianza: r.confianza, fuente: r.fuente });
+  for (const t of perfilExterno.tarifas || []) upsertEntradaDireccional(perfil.tarifas, t, { confianza: t.confianza, fuente: t.fuente });
+
+  if (USA_DB) {
+    try { const r = await db.actualizarPerfilOperativo(contacto.id, perfil); if (r) return perfil; }
+    catch (e) { console.error('[Contactos] Postgres falló fusionando perfil operativo, cae a archivo:', e.message); }
+  }
+  const c = cache.find(x => x.id === contacto.id);
+  if (c) { c.perfil_operativo = perfil; guardarDisco(); }
+  return perfil;
+}
+
+// Candado por proveedor — _actualizarPerfilOperativoInterno hace lectura →
+// mezcla en JS → escritura, SIN lock de fila (ni en Postgres ni en el
+// archivo). Confirmado con pruebas de concurrencia real (01-dic-2026, ver
+// scripts/test-perfil-proveedor-postgres.js): dos actualizaciones en
+// paralelo al mismo proveedor se pisaban entre sí (la segunda sobreescribía
+// con un perfil armado ANTES de que la primera terminara de guardar). Esta
+// cola encadena las llamadas por teléfono para que nunca corran dos a la
+// vez sobre el mismo proveedor — suficiente porque server-lite.js corre
+// como un solo proceso (ver colocaciones.js: "Es un solo proceso"). Esto NO
+// protege contra dos procesos/instancias distintas escribiendo a la vez
+// (eso sí necesitaría SELECT ... FOR UPDATE en Postgres) — no es el caso de
+// la arquitectura actual.
+const _colaPerfilOperativo = new Map(); // tel10 → promesa de la última escritura en curso
+function encolarPorTelefono(telefono, fn) {
+  const key = normalizarTelefono(telefono) || String(telefono);
+  const anterior = _colaPerfilOperativo.get(key) || Promise.resolve();
+  const turno = anterior.catch(() => {}).then(fn);
+  _colaPerfilOperativo.set(key, turno);
+  return turno.finally(() => { if (_colaPerfilOperativo.get(key) === turno) _colaPerfilOperativo.delete(key); });
+}
+function actualizarPerfilOperativo(telefono, agente, cambios, meta = {}) {
+  return encolarPorTelefono(telefono, () => _actualizarPerfilOperativoInterno(telefono, agente, cambios, meta));
+}
+function fusionarPerfilOperativoCompleto(telefono, agente, perfilExterno) {
+  return encolarPorTelefono(telefono, () => _fusionarPerfilOperativoCompletoInterno(telefono, agente, perfilExterno));
+}
+
+function textoCampo(campo, etiqueta, sufijo = '') {
+  if (!campo || campo.valor == null) return null;
+  const conf = confianzaEfectiva(campo);
+  const banderas = [conf === 'vencido' ? '⚠️ vencido, vuelve a confirmarlo' : conf === 'pendiente_verificar' ? 'sin confirmar' : conf === 'inferido' ? 'estimado por SOFIA' : null, campo.contradiccion_con_valor_anterior != null ? `antes dijo ${campo.contradiccion_con_valor_anterior}` : null].filter(Boolean);
+  return `${etiqueta}: ${campo.valor}${sufijo}${banderas.length ? ` (${banderas.join(', ')})` : ''}`;
+}
+
+// Bloque para el system prompt — "memoria progresiva": lo que SOFIA ya sabe
+// de este proveedor, para que CONSULTE antes de preguntar en vez de
+// repreguntar lo que ya le dijeron en otra conversación.
+function bloquePerfilOperativoProveedor(contacto) {
+  const p = parsearPerfilOperativo(contacto && contacto.perfil_operativo);
+  const lineas = [
+    textoCampo(p.flota_total, 'Flota total'),
+    textoCampo(p.capacidad_semanal_potencial, 'Capacidad semanal potencial', ' unidades'),
+    textoCampo(p.capacidad_ofrecida, 'Capacidad que ha ofrecido a ABSTORAGES', ' unidades'),
+    textoCampo(p.unidades_reservadas, 'Unidades reservadas (provisional, no confirmado)'),
+    textoCampo(p.unidades_confirmadas, 'Unidades confirmadas a viajes específicos'),
+  ].filter(Boolean);
+  const rutas = (p.rutas || []).map(r => textoCampo(r, `Ruta ${r.origen} → ${r.destino}`, r.frecuencia ? ` (${r.frecuencia})` : '')).filter(Boolean);
+  const tarifas = (p.tarifas || []).map(t => textoCampo({ ...t, valor: t.tarifa }, `Tarifa histórica ${t.origen} → ${t.destino}`, ' MXN')).filter(Boolean);
+  if (!lineas.length && !rutas.length && !tarifas.length) return '';
+  return `\n**📋 Lo que ya sabes de su operación (consúltalo antes de preguntar — no le repreguntes lo que ya está aquí; si dice algo distinto, es normal, solo actualiza):**\n` +
+    [...lineas, ...rutas, ...tarifas].map(l => `- ${l}`).join('\n') + '\n';
+}
+
 // ── Directorio de proveedores para la memoria de SOFIA ──────────────────────
 // SOFIA sabe QUÉ proveedores hay en la Base de Datos (nombre, empresa, rutas y
 // unidades) para poder responderle al equipo por chat o llamada. NUNCA se le
@@ -418,6 +640,38 @@ async function buscarPorTelefono(telefono, agente) {
   ) || null;
 }
 
+// FASE 3 — marca cuándo se le mandó el último seguimiento "de relación" (no
+// ligado a un folio puntual) — ver supplierFollowUp.js. Igual patrón
+// Postgres/archivo que el resto del módulo.
+async function marcarSeguimientoRelacion(id) {
+  if (USA_DB) {
+    try { const r = await db.marcarSeguimientoRelacion(id); if (r) return r; }
+    catch (e) { console.error('[Contactos] Postgres falló marcando seguimiento de relación, cae a archivo:', e.message); }
+  }
+  const c = cache.find(x => x.id === id);
+  if (c) { c.ultimo_seguimiento_relacion_en = new Date().toISOString(); guardarDisco(); }
+  return c || null;
+}
+
+// Versión atómica — evita seguimientos duplicados bajo ejecuciones
+// simultáneas (ver db.marcarSeguimientoRelacionSiCorresponde). En modo
+// archivo, la "atomicidad" es que revisar y escribir pasa SIN ningún
+// `await` entre medio — JS de un solo hilo garantiza que nada más puede
+// correr en ese tramo.
+async function marcarSeguimientoRelacionSiCorresponde(id, minDiasFrecuencia) {
+  if (USA_DB) {
+    try { return await db.marcarSeguimientoRelacionSiCorresponde(id, minDiasFrecuencia); }
+    catch (e) { console.error('[Contactos] Postgres falló en marcarSeguimientoRelacionSiCorresponde, cae a archivo:', e.message); }
+  }
+  const c = cache.find(x => x.id === id);
+  if (!c) return null;
+  const minMs = minDiasFrecuencia * 86400000;
+  if (c.ultimo_seguimiento_relacion_en && (Date.now() - new Date(c.ultimo_seguimiento_relacion_en).getTime()) < minMs) return null; // alguien más ya lo marcó
+  c.ultimo_seguimiento_relacion_en = new Date().toISOString();
+  guardarDisco();
+  return c;
+}
+
 // Bloque de contexto a inyectar en el system prompt cuando quien escribe/llama
 // ya es un contacto conocido — esto es lo que convierte "está guardado" en
 // "la IA realmente se acuerda": se arma con las últimas interacciones reales.
@@ -510,6 +764,7 @@ function bloqueContactoConocido(contacto, agente) {
     (contacto.planner_asignado && contacto.planner_asignado !== 'SOFIA' ? `**Planner asignado a este proveedor: ${contacto.planner_asignado}.** Preséntate como "asistente de ${contacto.planner_asignado}" la primera vez que le escribas en una conversación nueva (ej. "Hola, soy SOFIA de ABSTORAGES, asistente de ${contacto.planner_asignado}"). En el resto de la conversación ya no hace falta repetirlo cada mensaje, solo si él pregunta con quién trabaja o similar.\n\n` : '') +
     (contacto.tipo === 'cliente' ? bloqueDatosCliente(contacto) : '') +
     (contacto.perfil_relacion ? `\n**🧠 Así es tratar con esta persona (generado de su historial real — úsalo para un trato personalizado, nunca lo repitas textual ni lo menciones de forma robótica):**\n${contacto.perfil_relacion}\n\n` : '') +
+    (contacto.tipo === 'proveedor' ? bloquePerfilOperativoProveedor(contacto) : '') +
     (contacto.notas ? `**Nota importante guardada sobre esta persona — síguela siempre**: ${contacto.notas}\n\n` : '\n') +
     (interacciones ? `Interacciones previas relevantes:\n${interacciones}\n\n` : '\n') +
     `IMPORTANTE: esta persona YA está registrada en la Base de Datos de ABSTORAGES — NO le pidas nombre completo, teléfono ni correo (aunque el correo esté vacío, NO se lo pidas: ya lo identificas por teléfono), y NO apliques la regla de "PRIMER MENSAJE" con ella (esa regla es solo para desconocidos). Si te saluda, salúdala por su nombre y sigue la conversación normal.\n` +
@@ -898,4 +1153,11 @@ async function sembrarContactosPermanentes() {
 }
 sembrarContactosPermanentes().then(sembrarRutasIniciales).then(sembrarCatalogos);
 
-module.exports = { bloqueDirectorioProveedores, bloqueDirectorioNOA, protegerDatosProveedores, actualizarRutas, actualizarUnidades, actualizarPrioridad, actualizarExigenciaCalidad, actualizarSlaUrgencia, actualizarPlanner, porPlanner, subirManualCalidad, upsertContacto, eliminarContacto, listarPorAgente, obtenerDetalle, buscarPorTelefono, bloqueContactoConocido, obtenerPerfilClientePorNombre };
+module.exports = { bloqueDirectorioProveedores, bloqueDirectorioNOA, protegerDatosProveedores, actualizarRutas, actualizarUnidades, actualizarPrioridad, actualizarExigenciaCalidad, actualizarSlaUrgencia, actualizarPlanner, porPlanner, subirManualCalidad, upsertContacto, eliminarContacto, listarPorAgente, obtenerDetalle, buscarPorTelefono, bloqueContactoConocido, obtenerPerfilClientePorNombre,
+  // FASE 1 — memoria operativa estructurada del proveedor (ver sección arriba)
+  obtenerPerfilOperativo, actualizarPerfilOperativo, fusionarPerfilOperativoCompleto, parsearPerfilOperativo, confianzaEfectiva, bloquePerfilOperativoProveedor,
+  // Helpers de bajo nivel reusados por prospectosProveedor.js — mismo motor
+  // de merge/confianza, nunca una copia paralela de esta lógica.
+  perfilOperativoVacio, campoDato, actualizarCampoEscalarPerfil, upsertEntradaDireccional, normalizarTelefono,
+  // FASE 3
+  marcarSeguimientoRelacion, marcarSeguimientoRelacionSiCorresponde };

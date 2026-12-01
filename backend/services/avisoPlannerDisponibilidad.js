@@ -57,4 +57,29 @@ async function avisarPlanner(d) {
   }
 }
 
-module.exports = { avisarPlanner, TELEFONOS_PLANNER };
+// ─── Aviso a LOS 4 PLANNERS cuando un proveedor negocia liberar flota propia ─
+// Pedido explícito del usuario (27-nov-2026): a diferencia de avisarPlanner
+// (arriba), que solo le avisa al planner asignado de ESE proveedor, aquí se
+// avisa a los 4 planners por igual — porque cualquiera de ellos puede
+// aprovechar esa unidad para sus propios clientes, no solo quien tenga ese
+// proveedor asignado. Se usa tanto para el aviso inmediato (en cuanto el
+// proveedor confirma los días) como para el recordatorio recurrente de cada
+// día de la semana que le toque (ver recordatorioFlotaNegociada.js).
+async function avisarTodosLosPlanners(f, { dia } = {}) {
+  if (!CONTENT_SID || !f) return;
+  const unidadesTxt = f.total_unidades != null ? `${f.total_unidades} unidad(es) propias` : 'unidad(es) propias (cantidad por confirmar)';
+  const diasTxt = (f.dias || []).join(', ') || 'por confirmar';
+  for (const [planner, telPlanner] of Object.entries(TELEFONOS_PLANNER)) {
+    const variables = {
+      '1': planner.split(' ')[0],
+      '2': f.nombre || 'un proveedor',
+      '3': unidadesTxt,
+      '4': dia ? `hoy (${dia}) es uno de sus días libres` : `libera unidades los días: ${diasTxt}`,
+      '5': dia || diasTxt,
+    };
+    await whatsappProactivo.enviarPlantillaSinCandado('sofia', telPlanner, CONTENT_SID, variables, { ignorarCapDiario: true })
+      .catch(e => console.error(`[avisoPlannerDisponibilidad] Error avisando a ${planner} (flota negociada):`, e.message));
+  }
+}
+
+module.exports = { avisarPlanner, avisarTodosLosPlanners, TELEFONOS_PLANNER };

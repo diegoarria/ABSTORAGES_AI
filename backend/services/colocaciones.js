@@ -15,7 +15,7 @@ const rutasProveedor = require('./rutasProveedor');
 const DATA_DIR = path.join(__dirname, '../../data');
 const FILE = path.join(DATA_DIR, 'sofia-operacion.json');
 
-let db = { colocaciones: {}, sugerencias: [], kpi: {}, disponibilidades: [] };
+let db = { colocaciones: {}, sugerencias: [], kpi: {}, disponibilidades: [], flotaNegociada: [] };
 try {
   if (fs.existsSync(FILE)) db = { ...db, ...JSON.parse(fs.readFileSync(FILE, 'utf8')) };
 } catch (e) { console.error('[colocaciones] No se pudo leer el archivo, se arranca vacío:', e.message); }
@@ -311,6 +311,42 @@ function agregarDisponibilidad({ telefono, nombre, fecha, ruta, unidad, detalle 
 const disponibilidades = () => db.disponibilidades.slice();
 function actualizarDisponibilidad(id, parche) { const d = db.disponibilidades.find(x => x.id === id); if (!d) return null; Object.assign(d, parche); guardar(); return d; }
 
+// ── Flota propia que un proveedor negocia directo con nosotros ──────────────
+// Pedido explícito del usuario (27-nov-2026): cuando un proveedor que dijo
+// "no tengo unidades" para una carga puntual resulta que SÍ tiene flota
+// propia, SOFIA negocia que libere una o varias unidades y en qué días de la
+// semana — esto se guarda aparte de "disponibilidades" (que es una promesa
+// puntual para una fecha concreta): aquí es un patrón semanal recurrente por
+// proveedor, no una fecha única.
+function normalizarDia(d) {
+  return String(d || '').toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '').trim();
+}
+function registrarFlota({ telefono, nombre, total_unidades, dias, notas }) {
+  if (!telefono) return null;
+  const diasNorm = Array.isArray(dias) ? [...new Set(dias.map(normalizarDia).filter(Boolean))] : [];
+  const existente = db.flotaNegociada.find(f => tel10(f.telefono) === tel10(telefono));
+  if (existente) {
+    if (total_unidades != null) existente.total_unidades = total_unidades;
+    if (diasNorm.length) existente.dias = diasNorm;
+    if (notas) existente.notas = String(notas).slice(0, 200);
+    if (nombre && !existente.nombre) existente.nombre = nombre;
+    existente.actualizada = ahora();
+    guardar();
+    return existente;
+  }
+  const f = {
+    id: 'FL-' + Date.now().toString(36).toUpperCase() + Math.random().toString(36).slice(2, 5).toUpperCase(),
+    telefono, nombre: nombre || '', total_unidades: total_unidades ?? null, dias: diasNorm,
+    notas: notas ? String(notas).slice(0, 200) : '', creada: ahora(), actualizada: ahora(),
+    avisoInmediatoEn: null, ultimoAvisoDia: {},
+  };
+  db.flotaNegociada.push(f); db.flotaNegociada = db.flotaNegociada.slice(-300); guardar();
+  return f;
+}
+const flotaNegociada = () => db.flotaNegociada.slice();
+function marcarAvisoFlotaInmediato(id) { const f = db.flotaNegociada.find(x => x.id === id); if (!f) return null; f.avisoInmediatoEn = ahora(); guardar(); return f; }
+function marcarAvisoFlotaDia(id, dia) { const f = db.flotaNegociada.find(x => x.id === id); if (!f) return null; f.ultimoAvisoDia = f.ultimoAvisoDia || {}; f.ultimoAvisoDia[dia] = fechaMTY(); guardar(); return f; }
+
 // Dashboard de disponibilidad por ruta — pedido explícito del usuario
 // (27-oct-2026): "filtro por ruta y automáticamente me dice qué proveedores
 // tienen disponibilidad", en vez de tener que preguntar 1:1 a cada uno.
@@ -349,4 +385,5 @@ module.exports = {
   detenerBusqueda, asignar, cambiarEstado, marcarAviso, marcarUrgente, actualizarSeguimiento, actualizarMonitoreoNOA, guardarCambios, estadisticas, puntaje, comparativo, ranking,
   agregarDisponibilidad, disponibilidades, actualizarDisponibilidad, buscarDisponibilidadPorRuta,
   agregarSugerencia, sugerencias, resolverSugerencia, kpiBase, kpiMeta, kpiGuardar,
+  normalizarDia, registrarFlota, flotaNegociada, marcarAvisoFlotaInmediato, marcarAvisoFlotaDia,
 };

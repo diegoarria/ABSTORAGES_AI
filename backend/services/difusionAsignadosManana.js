@@ -53,9 +53,10 @@ function guardarUltimaFecha(fecha) {
 }
 
 function horaYFechaMTY() {
-  const fmt = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Monterrey', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false });
+  const fmt = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Monterrey', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false, weekday: 'short' });
   const p = Object.fromEntries(fmt.formatToParts(new Date()).map(x => [x.type, x.value]));
-  return { fecha: `${p.year}-${p.month}-${p.day}`, minutosDelDia: Number(p.hour) * 60 + Number(p.minute) };
+  const DIA_INDICE = { Sun: 0, Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6 };
+  return { fecha: `${p.year}-${p.month}-${p.day}`, minutosDelDia: Number(p.hour) * 60 + Number(p.minute), diaSemana: DIA_INDICE[p.weekday] };
 }
 
 const titulo = s => String(s || '').trim().split(/\s+/)[0].toLowerCase().replace(/^./, c => c.toUpperCase());
@@ -150,7 +151,11 @@ async function ejecutarRonda() {
 
 async function correrSiToca() {
   if (!HABILITADO) return;
-  const { fecha, minutosDelDia } = horaYFechaMTY();
+  const { fecha, minutosDelDia, diaSemana } = horaYFechaMTY();
+  // Solo lunes a viernes (pedido explícito del usuario, 27-nov-2026) — sábado
+  // y domingo por la noche los cubre la plantilla nueva de disponibilidad
+  // semanal (ver difusionFinDeSemana.js), que ya pregunta por toda la semana.
+  if (diaSemana === 0 || diaSemana === 6) return;
   const inicioMin = HORA * 60 + MINUTO;
   if (minutosDelDia < inicioMin || minutosDelDia > inicioMin + VENTANA_MIN) return;
   if (ultimaFechaEnviada === fecha) return;

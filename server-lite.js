@@ -105,6 +105,10 @@ const difusionAsignados = require('./backend/services/difusionAsignados');
 const difusionAsignadosManana = require('./backend/services/difusionAsignadosManana');
 const respuestaNocheTracker = require('./backend/services/respuestaNocheTracker');
 const difusionClientes = require('./backend/services/difusionClientes');
+const difusionFinDeSemana = require('./backend/services/difusionFinDeSemana');
+const recordatorioFlotaNegociada = require('./backend/services/recordatorioFlotaNegociada');
+const capacityCommitmentManager = require('./backend/services/capacityCommitmentManager'); // FASE 3
+const supplierFollowUp = require('./backend/services/supplierFollowUp'); // FASE 3
 const cadenciaSeguimiento = require('./backend/services/cadenciaSeguimiento');
 const db          = require('./backend/db/db');
 const tms         = require('./backend/services/tms');
@@ -412,7 +416,7 @@ async function buscarUnidadParaOrden(lead) {
       return { estado: 'pausada' };
     }
     // Ranking + escalera por olas + horario + seguimiento: ver sofiaOperacion.js
-    sofiaOperacion.iniciarBusqueda(lead, elegidos);
+    sofiaOperacion.iniciarBusqueda(lead, elegidos).catch(e => console.error('[SOFIA] Error iniciando búsqueda (folio ' + lead.folio + '):', e.message));
     return { estado: 'iniciada', elegidos: elegidos.length, omitidos: omitidos.length, candidatos: candidatos.length };
   } catch (e) {
     console.error('[SOFIA] Error buscando unidad real para folio', lead.folio, ':', e.message);
@@ -774,9 +778,16 @@ app.post('/webhook/whatsapp', express.urlencoded({ extended: false }), async (re
     // Tarifas congeladas por ahora — respuesta fija, sin importar lo que diga el modelo alrededor
     const FRASE_TARIFA = 'Lo consultaré con mi equipo de ABSTORAGES.';
     const mencionoTarifa = !SOFIA_NEGOCIA_TARIFA && /TARIFA_MENCIONADA\s*:/i.test(respuesta);
-    // Proveedor sin unidades: solo agradece y pide aviso — nada de "¿algo más en lo que te ayude?"
-    const FRASE_SIN_UNIDADES = 'Muchas gracias, avísame cuando cuentes con disponibilidad.';
-    const dijoSinUnidades = /OFERTA_PROVEEDOR\s*:\s*\{[^}]*"disponible"\s*:\s*false/i.test(respuesta);
+    // Proveedor sin unidades para la carga ofrecida: en vez de dejarlo en
+    // "avísame cuando tengas", SOFIA negocia proactivamente su flota propia
+    // en 2 pasos fijos (pedido explícito del usuario, 27-nov-2026) — ver
+    // sofia-prompt.js. Cada frase se fuerza solo la primera vez en esta
+    // conversación; después se deja que el modelo siga el flujo con lo que
+    // ya tiene en el historial.
+    const FRASE_PREGUNTA_FLOTA = 'Perfecto, lo entiendo. Oye, ¿te puedo hacer una pregunta? ¿Cuántas unidades manejan ustedes?';
+    const FRASE_NEGOCIAR_FLOTA = 'Quisiera negociar contigo la posibilidad de que me des una o varias de tus unidades, para conectarte con nuestros clientes. Dime, ¿qué días de la semana se te liberan unidades?';
+    const dijoSinUnidades = /OFERTA_PROVEEDOR\s*:\s*\{[^}]*"disponible"\s*:\s*false/i.test(respuesta) && !yaDijoEnHistorial(history, RE_PREGUNTA_FLOTA);
+    const dijoFlotaProveedor = /FLOTA_PROVEEDOR\s*:\s*\{[^}]*"total_unidades"/i.test(respuesta) && !yaDijoEnHistorial(history, RE_NEGOCIAR_FLOTA);
     // Guardrail contra toneladas inventadas (incidente verificado 30-oct-2026,
     // ver datoInventadoGuard.js) — corte determinístico, no depende de que el
     // prompt obedezca.
@@ -796,7 +807,8 @@ app.post('/webhook/whatsapp', express.urlencoded({ extended: false }), async (re
     }
     const textoSalida = (agente === 'sofia' && !personaEquipo && /RECLAMO_PAGO\s*:/i.test(respuesta)) ? FRASE_RECLAMO_PAGO
       : (agente === 'sofia' && !personaEquipo && mencionoTarifa) ? FRASE_TARIFA
-      : (agente === 'sofia' && !personaEquipo && dijoSinUnidades) ? FRASE_SIN_UNIDADES
+      : (agente === 'sofia' && !personaEquipo && dijoFlotaProveedor) ? FRASE_NEGOCIAR_FLOTA
+      : (agente === 'sofia' && !personaEquipo && dijoSinUnidades) ? FRASE_PREGUNTA_FLOTA
       : inventoToneladas ? datoInventadoGuard.MENSAJE_DATO_SIN_CONFIRMAR
       : intentoTarifaMaria ? tarifaGuard.MENSAJE_RECHAZO_TARIFA
       : limpiarControlParaCliente(respuesta);
@@ -1204,15 +1216,22 @@ async function manejarMensajeKapso(phone, texto) {
   const FRASE_RECLAMO_PAGO = 'Enseguida lo revisaré con el equipo de administración, ellos podrán resolverte este tema lo antes posible.';
   const FRASE_TARIFA = 'Lo consultaré con mi equipo de ABSTORAGES.';
   const mencionoTarifa = !SOFIA_NEGOCIA_TARIFA && /TARIFA_MENCIONADA\s*:/i.test(respuesta);
-  const FRASE_SIN_UNIDADES = 'Muchas gracias, avísame cuando cuentes con disponibilidad.';
-  const dijoSinUnidades = /OFERTA_PROVEEDOR\s*:\s*\{[^}]*"disponible"\s*:\s*false/i.test(respuesta);
+  // Proveedor sin unidades para la carga ofrecida: negociación proactiva de
+  // su flota propia en 2 pasos fijos (pedido explícito del usuario,
+  // 27-nov-2026) — ver sofia-prompt.js. Cada frase se fuerza solo la primera
+  // vez en esta conversación.
+  const FRASE_PREGUNTA_FLOTA = 'Perfecto, lo entiendo. Oye, ¿te puedo hacer una pregunta? ¿Cuántas unidades manejan ustedes?';
+  const FRASE_NEGOCIAR_FLOTA = 'Quisiera negociar contigo la posibilidad de que me des una o varias de tus unidades, para conectarte con nuestros clientes. Dime, ¿qué días de la semana se te liberan unidades?';
+  const dijoSinUnidades = /OFERTA_PROVEEDOR\s*:\s*\{[^}]*"disponible"\s*:\s*false/i.test(respuesta) && !yaDijoEnHistorial(history, RE_PREGUNTA_FLOTA);
+  const dijoFlotaProveedor = /FLOTA_PROVEEDOR\s*:\s*\{[^}]*"total_unidades"/i.test(respuesta) && !yaDijoEnHistorial(history, RE_NEGOCIAR_FLOTA);
   // Guardrail contra toneladas inventadas (incidente verificado 30-oct-2026,
   // ver datoInventadoGuard.js) — corte determinístico, no depende de que el
   // prompt obedezca.
   const inventoToneladas = !personaEquipo && datoInventadoGuard.tieneToneladasInventadas(respuesta, systemPrompt);
   const textoSalida = (!personaEquipo && /RECLAMO_PAGO\s*:/i.test(respuesta)) ? FRASE_RECLAMO_PAGO
     : (!personaEquipo && mencionoTarifa) ? FRASE_TARIFA
-    : (!personaEquipo && dijoSinUnidades) ? FRASE_SIN_UNIDADES
+    : (!personaEquipo && dijoFlotaProveedor) ? FRASE_NEGOCIAR_FLOTA
+    : (!personaEquipo && dijoSinUnidades) ? FRASE_PREGUNTA_FLOTA
     : inventoToneladas ? datoInventadoGuard.MENSAJE_DATO_SIN_CONFIRMAR
     : limpiarControlParaCliente(respuesta);
   const MULETILLA = /[¿]?\s*(?:hay\s+)?(?:algo|alguna cosa)\s+m[aá]s\s+en\s+(?:lo\s+)?(?:que|qué)\s+(?:te\s+)?(?:pueda|podamos|puedo)\s+ayud(?:arte|ar)[^.?!]*[?.!]?/gi;
@@ -4825,8 +4844,19 @@ app.get('/api/gps/stream', (req, res) => {
 // ── Filtro de tokens de control (LEAD_DATA/NUEVA_ORDEN/CERRAR_CHAT/ESCALAR_HUMANO) ─
 // Estos tokens son solo para que el backend los parsee — JAMÁS deben llegar al
 // cliente final, ni en WhatsApp ni en el chat del portal/widget.
-const CONTROL_MARKERS = ['LEAD_DATA:', 'NUEVA_ORDEN:', 'CERRAR_CHAT', 'ESCALAR_HUMANO', 'UPSERT_CONTACTO:', 'ALERTA_CRITICA:', 'ESTATUS_SEGUIMIENTO:', 'RESULTADO_CONTACTO:', 'OFERTA_PROVEEDOR:', 'ESTATUS_UNIDAD:', 'OPERADOR_UNIDAD:', 'RECLAMO_PAGO:', 'DISPONIBILIDAD_FUTURA:', 'DISPONIBILIDAD_RUTA:', 'DIFUSION_RUTA:', 'PROVEEDOR_NUEVO:', 'CHECKLIST_CARGA:', 'REVISION_PENDIENTE:', 'DETENER_BUSQUEDA:', 'TARIFA_MENCIONADA:', 'SUGERENCIA_PROVEEDOR:', 'CONFIRMAR_UNIDAD_URGENTE:'];
+const CONTROL_MARKERS = ['LEAD_DATA:', 'NUEVA_ORDEN:', 'CERRAR_CHAT', 'ESCALAR_HUMANO', 'UPSERT_CONTACTO:', 'ALERTA_CRITICA:', 'ESTATUS_SEGUIMIENTO:', 'RESULTADO_CONTACTO:', 'OFERTA_PROVEEDOR:', 'ESTATUS_UNIDAD:', 'OPERADOR_UNIDAD:', 'RECLAMO_PAGO:', 'DISPONIBILIDAD_FUTURA:', 'DISPONIBILIDAD_RUTA:', 'DIFUSION_RUTA:', 'PROVEEDOR_NUEVO:', 'CHECKLIST_CARGA:', 'REVISION_PENDIENTE:', 'DETENER_BUSQUEDA:', 'TARIFA_MENCIONADA:', 'SUGERENCIA_PROVEEDOR:', 'CONFIRMAR_UNIDAD_URGENTE:', 'FLOTA_PROVEEDOR:', 'LIBERACION_UNIDADES:', 'PERFIL_PROVEEDOR_ACTUALIZADO:'];
 const CONTROL_MARKER_MAXLEN = Math.max(...CONTROL_MARKERS.map(m => m.length));
+
+// Negociación proactiva de flota con un proveedor (ver sofia-prompt.js,
+// sección "NEGOCIACIÓN PROACTIVA DE SU FLOTA") — antes de forzar una de las
+// 2 frases fijas del flujo, hay que revisar si SOFIA ya se la mandó antes EN
+// ESTA MISMA conversación, para no repetir la pregunta en cada mensaje
+// siguiente donde el modelo vuelva a emitir la misma señal.
+function yaDijoEnHistorial(history, regex) {
+  return (history || []).some(h => h.role === 'assistant' && regex.test(String(Array.isArray(h.content) ? h.content.map(c => c.text || '').join(' ') : h.content || '')));
+}
+const RE_PREGUNTA_FLOTA = /cu[áa]ntas unidades manejan ustedes/i;
+const RE_NEGOCIAR_FLOTA = /qu[ée] d[ií]as de la semana se te liberan unidades/i;
 
 // Limpia texto YA COMPLETO (no streaming) — usado para WhatsApp.
 function limpiarControlParaCliente(texto) {
@@ -4851,6 +4881,13 @@ function limpiarControlParaCliente(texto) {
     .replace(/TARIFA_MENCIONADA:\s*\{[\s\S]*?\}/gi, '')
     .replace(/SUGERENCIA_PROVEEDOR:\s*\{[\s\S]*?\}/gi, '')
     .replace(/CONFIRMAR_UNIDAD_URGENTE:\s*\{[\s\S]*?\}/gi, '')
+    .replace(/FLOTA_PROVEEDOR:\s*\{[\s\S]*?\}/gi, '')
+    .replace(/LIBERACION_UNIDADES:\s*\{[\s\S]*?\}/gi, '')
+    // Greedy y sin cruzar línea (a diferencia de las demás señales, esta SÍ
+    // trae objetos anidados — rutas/tarifas — así que el patrón no-greedy de
+    // arriba cortaría en la primera "}" interna y dejaría JSON roto visible
+    // al proveedor; aquí se toma hasta la ÚLTIMA "}" de la misma línea).
+    .replace(/PERFIL_PROVEEDOR_ACTUALIZADO:\s*\{.*\}/gi, '')
     .replace(/CERRAR_CHAT/gi, '')
     .replace(/ESCALAR_HUMANO/gi, '')
     .trim();
@@ -4990,6 +5027,10 @@ app.listen(PORT, async () => {
   mariaTmsWatch.iniciar();
   difusionAsignados.iniciar();
   difusionAsignadosManana.iniciar();
+  difusionFinDeSemana.iniciar();
+  recordatorioFlotaNegociada.iniciar();
+  capacityCommitmentManager.iniciar();
+  supplierFollowUp.iniciar();
   difusionClientes.iniciar();
   sofiaOperacion.iniciar({ sendPush });
   kpisSofia.iniciar();
